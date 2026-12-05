@@ -25,12 +25,44 @@ def guard_enabled() -> bool:
     return os.environ.get("UNITAP_QA_REPEAT_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def is_qa_menu(menu_path: str) -> bool:
+# Menus under QA/ that only steer the Editor (enter isolated Play, stop, dump state, cancel) and produce no
+# QA result: refusing them stopped agents halfway through a QA sequence (11 "Start isolated" refusals in
+# NEK's history, 2026-11-20..12-05). Projects add their own in unitap-qa.json at the project root:
+# {"controlMenus": ["regex", ...]} matched against the whole menu path.
+DEFAULT_CONTROL_MENU_PATTERN = r"/(Stop|Cancel|Dump|Dump state)$"
+PROJECT_CONFIG = "unitap-qa.json"
+
+
+def _project_control_patterns(project_root: Path | None) -> list[str]:
+    if project_root is None:
+        return []
+    try:
+        data = json.loads((project_root / PROJECT_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    patterns = data.get("controlMenus") if isinstance(data, dict) else None
+    return [p for p in patterns if isinstance(p, str)] if isinstance(patterns, list) else []
+
+
+def is_control_menu(menu_path: str, project_root: Path | None = None) -> bool:
+    patterns = [os.environ.get("UNITAP_QA_CONTROL_MENU_PATTERN") or DEFAULT_CONTROL_MENU_PATTERN]
+    patterns += _project_control_patterns(project_root)
+    for pattern in patterns:
+        try:
+            if re.search(pattern, menu_path or ""):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def is_qa_menu(menu_path: str, project_root: Path | None = None) -> bool:
     pattern = os.environ.get("UNITAP_QA_MENU_PATTERN") or DEFAULT_QA_MENU_PATTERN
     try:
-        return re.search(pattern, menu_path or "") is not None
+        matched = re.search(pattern, menu_path or "") is not None
     except re.error:
-        return re.search(DEFAULT_QA_MENU_PATTERN, menu_path or "") is not None
+        matched = re.search(DEFAULT_QA_MENU_PATTERN, menu_path or "") is not None
+    return matched and not is_control_menu(menu_path, project_root)
 
 
 def _git(project_root: Path, *args: str) -> bytes | None:
@@ -75,7 +107,7 @@ def _read_state(project_root: Path) -> dict:
 
 def check_repeat(project_root: Path | None, menu_path: str) -> dict | None:
     """Return the previous run when this QA menu would rerun on an unchanged project."""
-    if project_root is None or not guard_enabled() or not is_qa_menu(menu_path):
+    if project_root is None or not guard_enabled() or not is_qa_menu(menu_path, project_root):
         return None
     previous = _read_state(project_root).get(menu_path)
     if not isinstance(previous, dict) or not previous.get("fingerprint"):
@@ -87,7 +119,7 @@ def check_repeat(project_root: Path | None, menu_path: str) -> dict | None:
 
 
 def record_run(project_root: Path | None, menu_path: str, session: str | None = None) -> None:
-    if project_root is None or not is_qa_menu(menu_path):
+    if project_root is None or not is_qa_menu(menu_path, project_root):
         return
     fingerprint = project_fingerprint(project_root)
     if fingerprint is None:

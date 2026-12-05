@@ -267,6 +267,12 @@ def build_parser():
     parser.add_argument("--project", help="Unity project path", default=None)
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     parser.add_argument(
+        "--brief",
+        action="store_true",
+        help="Implies --json: print one line with ok, the error and the result's plain fields only "
+             "(no long lists); progress stays on stderr",
+    )
+    parser.add_argument(
         "--wait-lock",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -576,7 +582,87 @@ def build_parser():
     return parser, dispatch_table
 
 
+_BRIEF_TEXT_LIMIT = 400
+_BRIEF_LIST_LIMIT = 10
+
+
+def _brief_value(value):
+    if isinstance(value, str):
+        return value if len(value) <= _BRIEF_TEXT_LIMIT else value[:_BRIEF_TEXT_LIMIT] + "…"
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list) and all(isinstance(v, (str, int, float, bool)) for v in value):
+        shown = [_brief_value(v) for v in value[:_BRIEF_LIST_LIMIT]]
+        return shown + ([f"…{len(value) - _BRIEF_LIST_LIMIT} more"] if len(value) > _BRIEF_LIST_LIMIT else [])
+    if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+        # e.g. `editors`: one flat row per item, plain fields only
+        rows = [{k: (v[:120] + "…" if isinstance(v, str) and len(v) > 120 else v) for k, v in item.items()
+                 if isinstance(v, (str, int, float, bool))} for item in value[:_BRIEF_LIST_LIMIT]]
+        return rows + ([f"…{len(value) - _BRIEF_LIST_LIMIT} more"] if len(value) > _BRIEF_LIST_LIMIT else [])
+    return _OMIT
+
+
+_OMIT = object()
+
+
+def brief_payload(data):
+    """One-line digest of a unitap JSON response: agents piped --json into tail or python 3,000+ times."""
+    if not isinstance(data, dict):
+        return data
+    out = {}
+    for key, value in data.items():
+        if key == "result" and isinstance(value, dict):
+            plain = {k: _brief_value(v) for k, v in value.items()}
+            out[key] = {k: v for k, v in plain.items() if v is not _OMIT}
+            omitted = sorted(k for k, v in plain.items() if v is _OMIT)
+            if omitted:
+                out[key]["omitted"] = omitted
+        elif key == "error" and isinstance(value, dict):
+            error = {k: value.get(k) for k in ("code", "message") if value.get(k) is not None}
+            details = value.get("details") if isinstance(value.get("details"), dict) else {}
+            for k in ("hint", "override", "didYouMean"):
+                if details.get(k) is not None:
+                    error[k] = _brief_value(details[k])
+            out[key] = error
+        elif key == "remote" and isinstance(value, dict):
+            out[key] = {k: _brief_value(v) for k, v in value.items()
+                        if k in ("host", "label", "pulled", "notPulled", "wroteBack", "writeBackConflicts")}
+        else:
+            brief = _brief_value(value)
+            if brief is not _OMIT:
+                out[key] = brief
+    return out
+
+
 def main():
+    if "--brief" in sys.argv[1:]:
+        _main_brief()
+        return
+    _main_with_dialog_guard()
+
+
+def _main_brief():
+    """Run with --json and print the digest of whatever JSON the command wrote."""
+    import io
+
+    # Accepted anywhere (also after the subcommand); the command itself runs as plain --json.
+    sys.argv = [sys.argv[0], "--json", *[a for a in sys.argv[1:] if a not in ("--brief", "--json")]]
+    buffer = io.StringIO()
+    real_stdout = sys.stdout
+    try:
+        with contextlib.redirect_stdout(buffer):
+            _main_with_dialog_guard()
+    finally:
+        text = buffer.getvalue()
+        try:
+            digest = json.dumps(brief_payload(json.loads(text)), ensure_ascii=False)
+        except ValueError:
+            digest = text.rstrip("\n")
+        if digest:
+            print(digest, file=real_stdout, flush=True)
+
+
+def _main_with_dialog_guard():
     try:
         _main()
     except EditorDialogBlocking as ex:
@@ -705,6 +791,23 @@ def _main():
     if args.command not in _IDENTITY_CHECK_EXEMPT_COMMANDS and not foreign_cli_allowed():
         identity = check_cli_identity(resolved_project)
         if identity.get("matches") is False:
+            # Agents pointing another checkout's scripts/unitap at a clone hit this ~27 times (2026-11-20..12-05)
+            # and always reran with the clone's own copy; run it for them.
+            own_root = (identity.get("projectPackage") or {}).get("root")
+            own_entry = Path(own_root) / "cli" / "unitap.py" if own_root else None
+            if own_entry is not None and own_entry.is_file() and not os.environ.get("UNITAP_REEXEC_FROM"):
+                print(f"[unitap] running the project's own unitap: {own_entry}", file=sys.stderr, flush=True)
+                import subprocess
+
+                # A child, not exec: an older copy may not know newer options (--brief is already applied here).
+                child = subprocess.run(
+                    [sys.executable, str(own_entry), *sys.argv[1:]],
+                    stdout=subprocess.PIPE, text=True,
+                    env={**os.environ, "UNITAP_REEXEC_FROM": str(identity.get("cliRoot"))},
+                )
+                sys.stdout.write(child.stdout)
+                sys.stdout.flush()
+                sys.exit(child.returncode)
             _print_cli_error(
                 args,
                 "unitap_copy_mismatch",

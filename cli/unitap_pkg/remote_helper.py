@@ -457,8 +457,83 @@ def relink(params):
     return {"ok": True, "relinked": relinked, "dangling": dangling[:20], "danglingCount": len(dangling)}
 
 
+WRITTEN_DIRS = ("Assets", "ProjectSettings", "Packages")
+WRITTEN_LIMIT = 2000
+
+
+def _meta_guid(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for _ in range(5):
+                line = handle.readline()
+                if line.startswith("guid:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def written(params):
+    """Files the mirror's Editor wrote since the last mark, then set a new mark.
+
+    The next sync (rsync --delete from the source tree) would otherwise silently undo them: regenerated
+    settings, new .meta files for new scripts (2026-11-06 / 11-30). Only reported when the previous mark
+    was set by the same session from the same source tree, so one session never receives another's files.
+    """
+    key, label, session = params.get("key"), params.get("label"), params.get("session")
+    if not (isinstance(key, str) and _KEY.match(key) and isinstance(label, str) and _LABEL.match(label)):
+        return {"ok": False, "error": {"code": "invalid_mirror", "message": "bad key/label"}}
+    root = BASE / key / label
+    project = root / (params.get("projectRel") or ".")
+    meta_path = root / ".unitap-mirror.json"
+    handle = _lock()
+    try:
+        meta = _read_json(meta_path) or {}
+        previous = meta.get("writtenMark") or {}
+        now = time.time()
+        meta["writtenMark"] = {"at": now, "session": session, "sourcePath": params.get("sourcePath"),
+                               "originAt": params.get("originAt")}
+        _write_json(meta_path, meta)
+    finally:
+        handle.close()
+    if params.get("markOnly"):
+        return {"ok": True, "files": [], "since": None}
+    same = (previous.get("session") == session and previous.get("sourcePath") == params.get("sourcePath")
+            and previous.get("at"))
+    if not same:
+        return {"ok": True, "files": [], "since": None}
+    since = float(previous["at"])
+    files = []
+    truncated = False
+    for top in WRITTEN_DIRS:
+        base = project / top
+        if not base.is_dir():
+            continue
+        for folder, dirs, names in os.walk(str(base)):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith("~")]
+            for name in names:
+                if name.startswith(".") or name.endswith("~"):
+                    continue
+                path = os.path.join(folder, name)
+                try:
+                    stat = os.lstat(path)
+                except OSError:
+                    continue
+                # Future-dated files (a tracked .meta dated 2086 exists in NEK) are not the Editor's writes.
+                if since < stat.st_mtime < now + 3600 and not os.path.islink(path):
+                    if len(files) >= WRITTEN_LIMIT:
+                        truncated = True
+                        break
+                    entry = {"rel": os.path.relpath(path, str(project)), "mtime": stat.st_mtime, "size": stat.st_size}
+                    if name.endswith(".meta"):
+                        entry["guid"] = _meta_guid(path)
+                    files.append(entry)
+    return {"ok": True, "files": files, "since": since, "originAt": previous.get("originAt"),
+            "truncated": truncated}
+
+
 ACTIONS = {"probe": probe, "claim": claim, "touch": touch, "release": release, "list": list_mirrors, "prune": prune,
-           "relink": relink, "reap": reap}
+           "relink": relink, "reap": reap, "written": written}
 
 
 def main(argv):

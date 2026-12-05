@@ -36,8 +36,14 @@ unitap --json describe unicli:GameObject.Find
 | シーン・Prefab・アセット・一般的な Unity API | `commands --live --search ...` → `describe unicli:...` → `exec ...` |
 | ゲーム固有の検証や操作 | `describe tool:...` → `tool_exec --tool ... --params ...` |
 | Game View / Editor Window の確認 | `capture` / `capture_editor`、または `capture_sceneview` ツール |
-| 既存コマンドで表せない一時的な C# 調査 | `eval` |
+| 既存コマンドで表せない一時的な C# 調査 | UniCLI がある Mac だけ `eval`（`unicli check` で確認）。無ければ Editor フォルダに一時の `[MenuItem]` を書いて `execute_menu`、結果はファイルへ書く |
 | UniCLI 導入・接続・バージョン確認 | `unicli check` / `unicli status` |
+
+`exec` / `eval` は UniCLI（`unicli` コマンド）が入った Mac でしか動かない。2026-12 時点で cypher・harry・eipoc のどれにも入っておらず、`eval` は毎回 `unicli_not_found` で失敗していた（eipoc で116回）。
+
+### 出力を短く読む（`--brief`）
+
+`--brief` は `--json` を含み、1行で `ok`・`error`（code・message・hint）・`result` の単純な値だけを出す（長い配列や入れ子は `omitted` に名前だけ）。`| tail` や `| python3 -c json.load` で整形しなくてよい。サブコマンドの後に書いてもよい。全文が要る時だけ `--json` に戻す。`--json` の出力に `2>&1` を付けない（stderr の `[unitap] ...` 進捗行が混ざって JSON として読めなくなる。過去73回）。
 
 ```sh
 unitap --json exec PlayMode.Status
@@ -95,12 +101,12 @@ unitap --json test_runs summary --all-projects
 
 - `launch` は他プロジェクトの Editor を終了しない。終了するのは同じプロジェクトの Editor だけ。別プロジェクトも止めたい場合だけ `--kill-all` を明示する（他セッションの作業を壊すため通常は使わない）。
 - `launch --restart` は heartbeat が止まった・凍結した Editor、または ProjectVersion.txt と違う Unity で開いている Editor だけを再起動する。コンパイルが進まない等、応答はあるが壊れている Editor の復旧には `--restart --force-restart` を使う。応答している Editor は `restartSkipped: true` を返して残す。
-- Editor の終了は `quit`（このプロジェクトの Editor だけ）。`execute_menu File/Quit` は拒否される。プロセス一覧を取れなかった時は `process_list_failed`、一覧に無いのに新しい heartbeat の PID が生きている時は `unity_quit_unconfirmed` で失敗し、「起動していない」と誤って成功しない。
+- Editor の終了は `quit`（このプロジェクトの Editor だけ）。AppleScript の quit で終わらない Editor（AppleEvent が時間切れになる・保存の確認が出る）は、15秒（`UNITAP_UNITY_QUIT_TIMEOUT_SECONDS`）待って SIGTERM で閉じる。AppleEvent 自体が失敗した時は待たない（以前は毎回60秒待っていた）。`execute_menu File/Quit` は拒否される。プロセス一覧を取れなかった時は `process_list_failed`、一覧に無いのに新しい heartbeat の PID が生きている時は `unity_quit_unconfirmed` で失敗し、「起動していない」と誤って成功しない。
 - `focus` / `compile_check` の前面化は対象プロジェクトの PID だけを扱い、見つからなければ別の Unity を前面化せず失敗する。
 - `editors` でマシン上の全 Editor（プロジェクト・PID・メモリ・起動からの分数 `uptimeMinutes`・`batchMode`・heartbeat・排他ロック・lease 保持者・最後の操作 `lastCommand` と `idleMinutes`・置き忘れ候補 `staleCandidate`）を確認できる。
 - **作業が終わったら Editor を閉じる。** 報告の前に、自分が起動・使用した Editor（clone は必ず）を `quit` し、`editors` で消えたのを確かめる。ユーザーの返事待ちで止まる時も閉じる（開いたままの Editor が何日も残り、メモリと CPU を使い続けるため）。
 - 自分が使っていない Editor は、`staleCandidate: true` のものだけ終わったセッションの置き忘れとして閉じてよい。候補になるのは、起動後に unitap で操作され、最後の操作から6時間（`UNITAP_STALE_EDITOR_MINUTES`）過ぎ、lease・排他ロック・コンパイル中・batchmode のどれでもない Editor だけ。起動後に unitap の操作が無い Editor（手で開いたもの）は候補にしない。候補でない理由は `notStaleBecause` に出る。
-- QA メニュー（パスに `/QA/` を含む `execute_menu`）は、前回その同じメニューを流した時から Assets・Packages・ProjectSettings が何も変わっていなければ `qa_repeat_unchanged` で拒否される。同じQAをコードを変えずに繰り返さず、前回の結果ファイルの失敗内容と撮影を見て直してから流す。前回の実行が Editor の不調などで結果を出さずに終わった時だけ `--allow-repeat` を付ける。記録は `Library/Unitap/qa-runs.json`。対象のパターンは `UNITAP_QA_MENU_PATTERN`、無効化は `UNITAP_QA_REPEAT_GUARD=0`。
+- QA メニュー（パスに `/QA/` を含む `execute_menu`）は、前回その同じメニューを流した時から Assets・Packages・ProjectSettings が何も変わっていなければ `qa_repeat_unchanged` で拒否される。同じQAをコードを変えずに繰り返さず、前回の結果ファイルの失敗内容と撮影を見て直してから流す。前回の実行が Editor の不調などで結果を出さずに終わった時だけ `--allow-repeat` を付ける。記録は `Library/Unitap/qa-runs.json`。対象のパターンは `UNITAP_QA_MENU_PATTERN`、無効化は `UNITAP_QA_REPEAT_GUARD=0`。結果を出さない操作メニュー（`/Stop`・`/Cancel`・`/Dump` で終わるもの、およびプロジェクト直下 `unitap-qa.json` の `controlMenus` に正規表現で書いたもの。例：隔離 Play の開始）はこの判定から外れ、何度でも流せる。`UNITAP_QA_CONTROL_MENU_PATTERN` で既定の正規表現を置き換えられる。
 - 起動・コンパイル中の既知のダイアログ（Enter Safe Mode? は Ignore、Corrupted Library は Rebuild、外部変更されたシーンは Reload、UI Toolkit Particles は Cancel、Unity 6.6 で初回に出る Importing N scoped registries は Close）は、Editor コマンドの間に動く監視が、開いているすべての Editor について自動で押す（macOS のアクセシビリティ権限が必要）。AppleEvent は5秒上限。監視は巡回ごとに印を更新し、20秒以上更新がない監視（印のない旧版も含む）は次のコマンドで終了・再起動する。起動・heartbeat復旧・`compile_check` の待機中も5秒間隔で同期確認する。押したものはJSONの `dismissedDialogs`、Safe Modeを押した時は `hint` に記録する。Safe Mode が出たのはコンパイルエラーがある合図なので、続けて `compile_check` / `read_console` でエラーを直す。
 - 手動の `unitap --json dismiss_dialogs` は全Editorを1回走査し、`dismissedDialogs`・`remainingDialogs`（文言・ボタン・PID）を返す。未知のボタンは押さない。既知のボタンが見つかったのに押せなかった場合は `editor_dialog_blocking` で待機を打ち切る。走査自体は15秒上限で、失敗時は `editor_dialog_scan_failed`・`scanError` を返す（自動待機では `scanError` を添えて接続確認を続ける）。
 - Editor の heartbeat が `None`・stale のまま起動待ちが進まない時は、同じ待ちを繰り返さない。`editors` で対象 PID を確かめ、ダイアログが残っていないかを見る（例：System Events で `name of every button of every window of (first process whose unix id is <PID>)`。同名プロセスは保存した参照だと最初の Unity に解決されるので、PID で毎回指定する）。既知のダイアログなら上の監視と同じボタンを押して続ける。未知のダイアログ・押してはいけないもの（保存の確認など）は押さず、画面の内容を添えてユーザーに知らせる。
@@ -117,7 +123,7 @@ unitap --json lease release
 unitap --json lease status
 ```
 
-競合する lease と排他ロックの待ち時間は、それぞれ既定30秒。長く待つ予定がある場合だけ、サブコマンドの前に `--lock-timeout 1800` などを明示する。lease 自体の有効期限（`--ttl`、既定1800秒）とは別の値。取得できなかった場合も履歴に待機時間を残す。lease ファイルの更新用ロックを取得できなければ `lease_file_busy` で終了し、lease を変更しない。
+`editor_leased` のメッセージと `details` には持ち主・メモ・残り秒数（`secondsLeft`）が出る。すぐ同じコマンドを打ち直しても同じ失敗になるので、待つなら `--lock-timeout 900` のように待ち時間を延ばし、`sleep` ループを書かない。競合する lease と排他ロックの待ち時間は、それぞれ既定30秒。長く待つ予定がある場合だけ、サブコマンドの前に `--lock-timeout 1800` などを明示する。lease 自体の有効期限（`--ttl`、既定1800秒）とは別の値。取得できなかった場合も履歴に待機時間を残す。lease ファイルの更新用ロックを取得できなければ `lease_file_busy` で終了し、lease を変更しない。
 
 終了し忘れた lease は期限で自動失効する。所有セッションが既に存在しない場合だけ `lease release --force` または各コマンドの `--ignore-lease` を使う。
 
@@ -135,6 +141,8 @@ unitap --json --project <clone> quit
 unitap --json clone remove --dest <clone>                 # 未コミット変更・未参照コミットがあれば拒否
 ```
 
+`clone remove` は、git が追跡している資産の横に複製の Editor が書いた未追跡 `.meta`（元リポジトリに `.meta` が commit されていない資産）だけなら止めず、`discardedUnityMetas` に出して消す。それ以外の変更があれば、ファイル名を添えて拒否する。`clone create` は `.meta` が git に無い資産を `warnings` に出す（複製ごとに別の GUID になるので、元の checkout の `.meta` を commit する）。別の checkout の `scripts/unitap` で clone を指した時は、その clone が読み込む unitap の CLI に自動で切り替えて実行する。
+
 gitignore 済みで Unity が必要とするファイル（SDK・symlink 等）も複製し、元リポジトリ内を絶対パスで指す symlink は複製内の同じ場所へ張り替える（元のファイルを複製の Editor が書き換えないため）。元の外を指す symlink は共有のまま残り、`warnings` に件数が出る。複製は ProjectSettings（companyName / productName）が元と同じため、Play Mode の PlayerPrefs と `Application.persistentDataPath` を元の Editor と共有する。セーブデータを書き換える Play 検証を並行させる場合は、プロジェクト側の隔離手段（検証用データ保存先など）を使う。clone の実機ビルド・アプリ ID の扱いは利用プロジェクトの規約に従う。compile_check は Play Mode を止めてから実行するが、別セッションが `play` した Play Mode は止めずに `play_mode_in_use` で失敗する（止めてよい場合だけ `--stop-foreign-play`）。
 
 ## 空いている Mac で動かす（hosts / remote）
@@ -145,6 +153,7 @@ gitignore 済みで Unity が必要とするファイル（SDK・symlink 等）�
 - **決まった場所は続くコマンドにも効く**: 回した先はエージェントのセッション×プロジェクトごとに `~/.unitap/remote-placements.json` へ記録され、以後のコマンド（`status`・`wait_result`・`quit`・`lease`・`editors` を含む）は `--host` を付けなくても同じ Editor へ届く（12時間使わなければ失効）。この Mac で動かしたい時だけ `--host local`（または `UNITAP_HOST=local`）。特定の Mac は `--host eipoc` のように名前で指定する。
 - **作業ツリーの写し**: 回した先には `~/.unitap/remote/<key>/<label>/` に複製（mirror）を1セッション1つ持つ。プロジェクトを読むコマンドの前に毎回、未コミット・未追跡を含む作業ツリーを rsync する（Library・Temp・Logs・obj・.tmp・Build・IOS_Distribution*・.git は送らない。UserSettings は複製を作る時に一度だけ写し、以後は複製の Editor のものを残す）。共通の親の中を絶対パスで指す symlink（RWD の MasterDB → rwd-master など）は rsync から外し、複製の中の同じ場所を指すよう一度だけ張り替えて以後は触らない（毎回張り替えると、その間に動いている Editor が「Opening file failed」で止まるため）。
 - **置き忘れの Editor**: 写しの持ち主のセッションが2時間 unitap を使っていない（`release` を忘れた）写しの Editor は、`remote reap` が閉じる。写しの中で unitap のコマンドがまだ動いていれば閉じない。cypher の launchd（`com.nilone.unitap.reap`）が30分ごとに `~/.agent-rules/unitap/reap-pool.py` で全 Mac へ流す（launchd は外付けボリュームの checkout を読めないことがあるため、unitap が `~/.unitap/remote_helper.py` に最新の helper を置き、それを送る）。`--dry-run` で対象だけ見られる。`file:` 参照のパッケージがプロジェクトの外にあれば、共通の親から同じ相対配置で送る。初回はプロジェクトと Library を送るので数分かかり、2つ目以降の複製は既存の複製から APFS clone で作る。プロジェクト直下の `unitap-remote.json` で `sync`（追加で送るパス。プロジェクトからの相対）と `exclude`（rsync の除外パターン）を足せる。`shared` は共通の親の隣にあり全 clone で共有するフォルダ（RWD の `../rwd-remote-asset`）で、各 Mac の `~/.unitap/remote/<key>/<名前>`（写しの隣）へ、中身が変わった時だけ送る。`only` で送る子フォルダを絞り、その中の `{version}` は `versionFrom`（プロジェクト内ファイルへの正規表現。`slug: true` で英数字以外を `-` に）から決まる。手元に無ければ `ERROR shared folder missing` を出す。
+- **写しの Editor が書いたファイルを戻す**: 写しの Editor が `Assets/` に書いたファイル（設定の再生成・新しいスクリプトの `.meta` など）は、同期するコマンドの直後・次の同期の直前・`remote release`・引数なしの `remote pull` で手元へ戻る（JSON の `remote.wroteBack`）。戻すのは、印（前回の同期）以降に手元で変えていないファイルと、手元に無く git も追跡していない新しいファイルだけ。手元で消した追跡ファイルは戻さない。両方で変わったものは `writeBackConflicts`、`ProjectSettings/`・`Packages/` の変化は `mirrorOnlyChanges` に名前だけ出す（必要なら確かめて手で取る）。300件を超えたら戻さず `writeBackSkipped`。別セッションが前に使った写しのファイルは戻さない。
 - **結果**: 出力中の複製内のパスは手元のパスへ書き換え、名前の出たファイル・フォルダ（git 管理外）は手元の同じ場所へ持ち帰る。JSON 出力には `remote`（host・label・持ち帰ったパス）が付く。スクリプトが結果ファイルを自分で待つ時は `remote pull <手元のパス>...` で取り寄せる。引数の手元の絶対パスは複製内のパスへ直して渡す（相対パスは直さない）。QA の繰り返し防止（qa_repeat）は手元の git で判定する。`test_runs` は回した先の Mac に `origin`・`mirror` 付きで残る。
 - **始める前に決める**: lease を取ってから QA を流すスクリプトは、先に `remote place` を呼ぶ（`launch` と同じ判断で場所を決めて同期する。手元なら `placement: null`）。以後の `lease acquire` も同じ Editor に掛かる。
 - **終わる時**: `remote release` で回した先の Editor を閉じて複製を手放す（手元なら何もしない）。複製は残り、次のセッションが暖まった Library のまま使う。2時間触られていない複製の Editor は、別セッションが複製を取る時に閉じられる。`remote prune --days 14` で長く使っていない複製を消す。

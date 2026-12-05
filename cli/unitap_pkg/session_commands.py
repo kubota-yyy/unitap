@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -262,6 +263,21 @@ def do_editors(args, _port=None) -> None:
     }})
 
 
+def _wait_compile_before_quit(project_root: Path) -> None:
+    """quit ends in SIGTERM when Unity ignores the AppleEvent; do not cut a compile or import in half."""
+    limit = float(os.environ.get("UNITAP_QUIT_COMPILE_WAIT_SECONDS", "120"))
+    deadline = time.time() + max(0.0, limit)
+    noted = False
+    while time.time() < deadline:
+        hb = find_heartbeat(str(project_root))
+        if not hb or not check_heartbeat_fresh(hb) or not (hb.get("isCompiling") or hb.get("isUpdating")):
+            return
+        if not noted:
+            print("[unitap] the Editor is compiling/importing; waiting for it before quitting", file=sys.stderr, flush=True)
+            noted = True
+        time.sleep(1.0)
+
+
 def do_quit(args, _port=None) -> None:
     project_root = Path(args.project) if getattr(args, "project", None) else None
     if project_root is None:
@@ -284,6 +300,7 @@ def do_quit(args, _port=None) -> None:
             return
         print_unitap_response(args, {"ok": True, "result": {"quit": False, "message": "Unity is not running for this project."}})
         return
+    _wait_compile_before_quit(project_root)
     try:
         killed = kill_unity_processes(project_root, strict=True)
         remaining = list_unity_processes(project_root, strict=True)
@@ -330,6 +347,15 @@ def do_doctor(args, _port=None) -> None:
         warnings.append("unitap is a standalone clone, not a submodule pinned by the project repository.")
     if package.get("dirty"):
         warnings.append("unitap has uncommitted changes.")
+    if project_root is not None:
+        from .clone import assets_missing_meta_in_git
+
+        no_meta = assets_missing_meta_in_git(project_root)
+        if no_meta:
+            warnings.append(
+                f"{len(no_meta)} committed asset(s) have no .meta in git (e.g. {', '.join(no_meta[:3])}): each clone "
+                "and mirror gives them its own GUID. Commit the .meta files."
+            )
     heartbeat = None
     if project_root is not None:
         hb = find_heartbeat(str(project_root))

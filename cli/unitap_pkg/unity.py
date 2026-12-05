@@ -620,7 +620,10 @@ def kill_unity_processes(project_root: Path | None = None, strict: bool = False)
 
     terminated: list[int] = []
     remaining: set[int] = set()
-    quit_timeout = float(os.environ.get("UNITAP_UNITY_QUIT_TIMEOUT_SECONDS", "60"))
+    # Every quit in the history (cypher and eipoc, 2026-11-20..12-05, 300+) took ~61s: the AppleEvent did not
+    # make Unity exit, so the full wait ran out and SIGTERM then closed it within a second. Wait less, and not
+    # at all when the AppleEvent itself failed (Unity answers "AppleEvent timed out", -1712).
+    quit_timeout = float(os.environ.get("UNITAP_UNITY_QUIT_TIMEOUT_SECONDS", "15"))
     term_timeout = float(os.environ.get("UNITAP_UNITY_TERM_TIMEOUT_SECONDS", "20"))
 
     can_quit_by_app = True
@@ -633,7 +636,7 @@ def kill_unity_processes(project_root: Path | None = None, strict: bool = False)
 
     if platform.system().lower() == "darwin" and can_quit_by_app:
         try:
-            subprocess.run(
+            asked = subprocess.run(
                 ["osascript", "-e", 'tell application "Unity" to quit'],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -641,7 +644,7 @@ def kill_unity_processes(project_root: Path | None = None, strict: bool = False)
                 check=False,
             )
             remaining = {pid for pid, _ in targets}
-            deadline = time.time() + max(0.0, quit_timeout)
+            deadline = time.time() + (max(0.0, quit_timeout) if asked.returncode == 0 else 0.0)
             while remaining and time.time() < deadline:
                 remaining = {pid for pid in remaining if _process_exists(pid)}
                 if remaining:

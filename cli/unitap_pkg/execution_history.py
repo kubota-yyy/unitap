@@ -250,6 +250,20 @@ def extract_command_context_from_args(args) -> dict:
         }
         return context
 
+    if command in ("clone", "remote", "lease"):
+        # Without the sub-action the history showed 8,000 bare "remote" rows and could not tell a
+        # `remote pull` poll from a `remote place`, nor a failed `clone remove` from `clone create`.
+        action = getattr(args, "action", None)
+        context["action"] = action if isinstance(action, str) else None
+        params = {"action": context["action"]}
+        for key, attr in (("name", "name"), ("dest", "dest"), ("force", "force"), ("paths", "paths"),
+                          ("ttl", "ttl"), ("note", "note")):
+            value = getattr(args, attr, None)
+            if value not in (None, False, [], ""):
+                params[key] = value
+        context["requestParams"] = params
+        return context
+
     request_params = {}
     for key in ("suiteName", "testCasePath", "profile", "contextParam", "pack"):
         value = getattr(args, key, None)

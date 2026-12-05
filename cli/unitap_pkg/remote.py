@@ -684,6 +684,132 @@ def pull_paths(layout: dict, target: str, root: str, rels: list[str]) -> tuple[l
     return pulled, skipped
 
 
+WRITE_BACK_LIMIT = 300
+
+
+def _tracked_in_head(project: Path, rels: list[str]) -> set[str]:
+    if not rels:
+        return set()
+    try:
+        result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--", *rels],
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return set(rels)  # unknown: treat as tracked, so nothing deleted here comes back
+    if result.returncode != 0:
+        return set(rels)
+    return {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+
+
+def _guids_used_elsewhere(project: Path, metas: dict[str, str]) -> list[str]:
+    """The new .meta paths whose GUID some other .meta in this tree (tracked or not) already uses."""
+    if not metas:
+        return []
+    patterns = []
+    for guid in sorted(set(metas.values())):
+        patterns += ["-e", f"guid: {guid}"]
+    try:
+        # submodule.recurse=true (common in these repos) makes git refuse --untracked
+        result = subprocess.run(["git", "-c", "submodule.recurse=false", "-C", str(project), "grep", "-l",
+                                 "--untracked", "-F", *patterns,
+                                 "--", "*.meta"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return list(metas)  # cannot tell: treat all as moved, so nothing is duplicated
+    if result.returncode not in (0, 1):
+        return list(metas)
+    holders = [line for line in result.stdout.splitlines() if line]
+    used = set()
+    for holder in holders:
+        try:
+            head = (project / holder).read_text(encoding="utf-8", errors="replace")[:400]
+        except OSError:
+            continue
+        for guid in metas.values():
+            if f"guid: {guid}" in head:
+                used.add(guid)
+    return [rel for rel, guid in metas.items() if guid in used]
+
+
+def write_back(layout: dict, state: dict, config: dict, session: str) -> dict:
+    """Bring back what the mirror's Editor wrote under Assets/ before the next sync deletes it.
+
+    A file comes back when this tree has not changed it since the mirror was last marked (or does not
+    have it and git does not track it, i.e. it is new: a .meta for a new script). Files changed on both
+    sides are listed as conflicts and left alone. ProjectSettings/Packages are only listed.
+    """
+    project = layout["project"]
+    now = time.time()
+    found = call_helper(config, "written", {
+        "key": layout["key"], "label": state["label"], "session": session, "projectRel": layout["projectRel"],
+        "sourcePath": str(project), "originAt": now,
+    }, timeout=300)
+    files = (found.get("files") or []) if found.get("ok") else []
+    origin_at = found.get("originAt")
+    report: dict = {}
+    if not files or origin_at is None:
+        return report
+    candidates, others, conflicts = [], [], []
+    for item in files:
+        rel = item["rel"]
+        if not rel.startswith("Assets/"):
+            others.append(rel)
+            continue
+        local = project / rel
+        try:
+            stat = local.stat()
+        except OSError:
+            stat = None
+        if stat is not None:
+            if stat.st_size == item["size"] and abs(stat.st_mtime - item["mtime"]) < 1:
+                continue  # already the same
+            if stat.st_mtime > float(origin_at):
+                conflicts.append(rel)
+                continue
+        candidates.append(rel)
+    missing = [rel for rel in candidates if not (project / rel).exists()]
+    deleted_here = _tracked_in_head(project, missing)
+    pull = [rel for rel in candidates if rel not in deleted_here]
+    # A new .meta whose GUID another .meta here already has means the mirror's Editor moved or renamed the
+    # asset; bringing back only the new path would leave two assets with one GUID.
+    guids = {item["rel"]: item.get("guid") for item in files if item.get("guid")}
+    new_metas = {rel: guids[rel] for rel in pull if rel.endswith(".meta") and rel in guids and rel in missing}
+    moved = _guids_used_elsewhere(project, new_metas)
+    if moved:
+        drop = set(moved)
+        drop |= {rel[: -len(".meta")] for rel in moved}
+        drop |= {rel for rel in pull if any(rel.startswith(m[: -len(".meta")] + "/") for m in moved)}
+        pull = [rel for rel in pull if rel not in drop]
+        report["mirrorMoves"] = sorted(moved)[:MAX_PULLED_PATHS]
+        print(f"[unitap] the {state['host']} Editor seems to have moved {len(moved)} asset(s) (same GUID at a new "
+              f"path, e.g. {sorted(moved)[0]}); not brought back, move them here yourself", file=sys.stderr, flush=True)
+    if len(pull) > WRITE_BACK_LIMIT:
+        report["writeBackSkipped"] = (f"{len(pull)} files written in the mirror; too many to bring back safely. "
+                                      "Check what the menu did, then `remote pull <paths>`.")
+        pull = []
+    if pull:
+        listing = Path(tempfile.mkstemp(prefix="unitap-writeback-", suffix=".txt")[1])
+        try:
+            listing.write_text("".join(rel + "\n" for rel in pull), encoding="utf-8")
+            _rsync(["-a", f"--files-from={listing}", f"{state['target']}:{state['root']}/{layout['projectRel']}/",
+                    str(project) + "/"], timeout=1800)
+            report["wroteBack"] = pull[:MAX_PULLED_PATHS] + ([f"...{len(pull) - MAX_PULLED_PATHS} more"]
+                                                             if len(pull) > MAX_PULLED_PATHS else [])
+            print(f"[unitap] brought back {len(pull)} file(s) the {state['host']} Editor wrote, e.g. {pull[0]}",
+                  file=sys.stderr, flush=True)
+        except RemoteError as ex:
+            report["writeBackError"] = str(ex)
+        finally:
+            listing.unlink(missing_ok=True)
+    if conflicts:
+        report["writeBackConflicts"] = conflicts[:MAX_PULLED_PATHS]
+        print(f"[unitap] {len(conflicts)} file(s) changed both here and in the {state['host']} mirror; kept this "
+              f"tree's copy, e.g. {conflicts[0]}", file=sys.stderr, flush=True)
+    if others:
+        report["mirrorOnlyChanges"] = others[:MAX_PULLED_PATHS]
+        print(f"[unitap] the {state['host']} Editor changed {len(others)} file(s) outside Assets/ (not brought back; "
+              f"the next sync restores this tree's copy), e.g. {others[0]}", file=sys.stderr, flush=True)
+    return report
+
+
 def _mirror_paths_in(text: str, root: str) -> list[str]:
     found = []
     # JSON 文字列の中の改行は "\n"（バックスラッシュ + n）で届くので、バックスラッシュでもパスを切る
@@ -732,6 +858,9 @@ def prepare(placement: dict, layout: dict, *, sync: bool) -> dict:
                     excludes = ([e for e in layout["excludes"] if e not in FIRST_COPY_ONLY]
                                 if item["path"] == layout["project"] else [".git", ".DS_Store"])
                     _tar_copy(item["path"], target, f"{root}/{item['rel']}", excludes, timeout=7200)
+        if not claim.get("created"):
+            # Before rsync --delete makes the mirror match this tree again.
+            state.update(write_back(layout, state, config, session))
         wanted = anchor_links(layout)
         sync_tree(layout, target, root, wanted)
         links = call_helper(config, "relink", {"root": root, "projectRel": layout["projectRel"],
@@ -743,6 +872,10 @@ def prepare(placement: dict, layout: dict, *, sync: bool) -> dict:
                   f"and dangle there, e.g. {links['dangling'][0]}; add their target to the project's sync list",
                   file=sys.stderr, flush=True)
         state["relinked"] = links.get("relinked", 0)
+        # Start the mark here: what the Editor writes from now on is what write_back brings back.
+        call_helper(config, "written", {"key": layout["key"], "label": claim["label"], "session": session,
+                                        "projectRel": layout["projectRel"], "sourcePath": str(layout["project"]),
+                                        "originAt": time.time(), "markOnly": True}, timeout=60)
         shared = sync_shared(layout, target, root)
         if shared:
             state["sharedSynced"] = shared
@@ -798,7 +931,7 @@ def forward(args, placement: dict, project: Path, argv: list[str] | None = None)
     layout = project_layout(project)
     command = args.command
     menu = getattr(args, "menuPath", None) if command == "execute_menu" else None
-    if menu and qa_repeat.is_qa_menu(menu):
+    if menu and qa_repeat.is_qa_menu(menu, project):
         # The mirror has no .git, so the repeat guard runs here against the real tree.
         from .commands import _check_qa_repeat
         _check_qa_repeat(args, menu)
@@ -808,9 +941,21 @@ def forward(args, placement: dict, project: Path, argv: list[str] | None = None)
     code, stdout = run_remote(layout, state, argv)
     root = state["root"]
     pulled, skipped = pull_paths(layout, state["target"], root, _mirror_paths_in(stdout, root))
+    if command not in NO_SYNC_COMMANDS:
+        # e.g. a menu that regenerates tracked settings: show its files here right away, not only at the next sync.
+        try:
+            after = write_back(layout, state, load_hosts().get(state["host"]) or {}, state["session"])
+        except RemoteError as ex:
+            after = {"writeBackError": str(ex)}
+        for field, value in after.items():
+            if isinstance(value, list):
+                state[field] = list(state.get(field) or []) + value
+            else:
+                state[field] = value
     text = stdout.replace(root, str(layout["anchor"]))
     info = {"host": state["host"], "label": state["label"], "mirror": root, "localTree": str(layout["anchor"])}
-    for field in ("syncSeconds", "created", "seeded", "reaped"):
+    for field in ("syncSeconds", "created", "seeded", "reaped", "wroteBack", "writeBackConflicts",
+                  "writeBackSkipped", "writeBackError", "mirrorOnlyChanges"):
         if state.get(field):
             info[field] = state[field]
     if pulled:
@@ -934,15 +1079,24 @@ def do_remote(args, _port=None) -> None:
         return
     layout = project_layout(project)
     config = hosts.get(placement["host"]) or {}
+    target = config.get("ssh")
+    mirror_state = {"host": placement["host"], "label": placement["label"], "root": placement.get("root"),
+                    "target": target}
     if action == "release":
+        # Last chance: the next session to claim this mirror syncs its own tree over it.
+        written_back = {}
+        if target and placement.get("root"):
+            try:
+                written_back = write_back(layout, mirror_state, config, placement.get("session") or session)
+            except RemoteError as ex:
+                written_back = {"writeBackError": str(ex)}
         result = call_helper(config, "release", {"key": layout["key"], "label": placement["label"], "session": session,
                                                  "quit": not args.keep_editor}, timeout=300)
         if result.get("ok"):
             drop_placement(session, project)
         _emit(args, {"ok": bool(result.get("ok")), "host": placement["host"], "label": placement["label"],
-                     "result": result}, 0 if result.get("ok") else 1)
+                     "result": result, **written_back}, 0 if result.get("ok") else 1)
         return
-    target = config.get("ssh")
     if action == "sync":
         state = prepare(placement, layout, sync=True)
         _emit(args, {"ok": True, "host": state["host"], "label": state["label"], "syncSeconds": state.get("syncSeconds")})
@@ -957,6 +1111,11 @@ def do_remote(args, _port=None) -> None:
                 rels.append(os.path.relpath(path, layout["anchor"]))
             except ValueError:
                 continue
+        if not args.paths:
+            # No paths: bring back what the Editor wrote under Assets/ (tracked or new files, .meta included).
+            _emit(args, {"ok": True, "host": placement["host"],
+                         **write_back(layout, mirror_state, config, placement.get("session") or session)})
+            return
         pulled, skipped = pull_paths(layout, target, root, [r for r in rels if not r.startswith("..")])
         _emit(args, {"ok": True, "host": placement["host"], "pulled": pulled, "notPulled": skipped})
         return

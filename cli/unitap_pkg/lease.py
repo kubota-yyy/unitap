@@ -217,10 +217,17 @@ def wait_for_foreign_lease(
         if not lease_is_active(current) or (owner and current.get("owner") == owner):
             return time.monotonic() - started
         if not wait or time.monotonic() >= deadline:
+            expires = _parse_time((current or {}).get("expiresAt"))
+            left = max(0, int((expires - _now()).total_seconds())) if expires else None
+            holder = f"{current.get('owner')}" + (f" ({current.get('note')})" if current.get("note") else "")
             raise EditorLeasedError(
-                "Another session holds the Unity Editor lease for this project. "
-                "Wait for it, use a cloned project (`unitap clone`), or pass --ignore-lease if that session is gone.",
+                f"Another session holds the Unity Editor lease for this project: {holder}"
+                + (f", for up to {left}s more" if left is not None else "") + ". "
+                "Wait longer with `--lock-timeout <seconds>` before the subcommand, work in a clone "
+                "(`unitap clone create`), or pass --ignore-lease only if that session is gone.",
                 {
+                    "secondsLeft": left,
+                    "hint": "--lock-timeout 900 waits up to 15 minutes; retrying right away fails the same way",
                     "holder": current,
                     "requestedBy": owner,
                     "waited": wait,

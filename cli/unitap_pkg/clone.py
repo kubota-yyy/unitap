@@ -436,6 +436,13 @@ def create_clone(
     missing = unresolved_file_packages(dest_project)
     if missing:
         warnings.append("Some file: packages do not resolve from the clone; fix Packages/manifest.json or choose --dest next to the source.")
+    if mode == "worktree":
+        no_meta = assets_missing_meta_in_git(src)
+        if no_meta:
+            warnings.append(
+                f"{len(no_meta)} committed asset(s) have no .meta in git (e.g. {', '.join(no_meta[:3])}); the clone's "
+                "Editor gives them new GUIDs. Commit the source's .meta files."
+            )
 
     return {
         "projectPath": str(dest_project),
@@ -527,6 +534,66 @@ def list_untracked_worktrees(src: Path, known_clones: list[dict] | None = None) 
     return untracked
 
 
+# Folders Unity imports as one asset: what is inside has no .meta of its own.
+_OPAQUE_FOLDER_SUFFIXES = (".androidlib", ".bundle", ".framework", ".xcframework", ".plugin", ".app")
+
+
+def assets_missing_meta_in_git(project: Path) -> list[str]:
+    """Committed files/folders under Assets/ whose .meta is not committed (project-relative)."""
+    result = _run(["git", "-C", str(project), "ls-files", "-z", "--", "Assets"])
+    if result.returncode != 0:
+        return []
+    tracked = {item for item in result.stdout.split("\0") if item}
+    wanted = set()
+    for path in tracked:
+        if path.endswith(".meta"):
+            continue
+        parts = path.split("/")
+        for depth in range(2, len(parts) + 1):
+            wanted.add("/".join(parts[:depth]))
+    missing = []
+    for path in sorted(wanted):
+        parts = path.split("/")
+        if any(p.startswith(".") or p.endswith("~") for p in parts):
+            continue  # Unity ignores hidden and ~ entries
+        if any(p.endswith(_OPAQUE_FOLDER_SUFFIXES) for p in parts[:-1]):
+            continue
+        if path + ".meta" not in tracked:
+            missing.append(path)
+    return missing
+
+
+def _split_unity_metas(repo_root: Path, porcelain: list[str]) -> tuple[list[str], list[str]]:
+    """Separate untracked .meta files that Unity wrote for already-tracked assets from real work.
+
+    When the source repository is missing a .meta in git, the clone's Editor writes its own (with a new GUID)
+    and `clone remove` refused every time (29 refusals in NEK's history, 2026-11-20..12-05). Such a .meta
+    holds nothing to keep: the asset itself is committed. They are reported instead of blocking.
+    """
+    candidates = []
+    rest = []
+    for line in porcelain:
+        path = line[3:].strip().strip('"')
+        if line.startswith("?? ") and path.endswith(".meta") and not path.endswith("/"):
+            candidates.append((line, path[: -len(".meta")]))
+        else:
+            rest.append(line)
+    if not candidates:
+        return rest, []
+    tracked = set(_git_lines(repo_root, "ls-files", "--", *[asset for _, asset in candidates]))
+    tracked_dirs = set()
+    for asset in [a for _, a in candidates if a not in tracked]:
+        if _git_lines(repo_root, "ls-files", "--", asset + "/"):
+            tracked_dirs.add(asset)
+    metas = []
+    for line, asset in candidates:
+        if asset in tracked or asset in tracked_dirs:
+            metas.append(line[3:].strip().strip('"'))
+        else:
+            rest.append(line)
+    return rest, metas
+
+
 def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
     src = src.resolve()
     target = target.resolve()
@@ -538,14 +605,18 @@ def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
 
     git_root = Path(marker["gitRoot"]) if marker.get("gitRoot") else None
     check_root = git_root or (target if (target / ".git").exists() else None)
+    unity_metas: list[str] = []
     if check_root is not None and not force:
         nested = _nested_repo_problems(check_root)
         if nested:
             raise RuntimeError("Submodule work would be lost: " + "; ".join(nested) + ". Push it or pass --force.")
         dirty = _git_lines(check_root, "status", "--porcelain", "--untracked-files=normal")
+        dirty, unity_metas = _split_unity_metas(check_root, dirty)
         if dirty:
+            shown = ", ".join(line[3:] for line in dirty[:8]) + (" ..." if len(dirty) > 8 else "")
             raise RuntimeError(
-                f"Clone has {len(dirty)} uncommitted change(s). Commit/push them or pass --force to discard."
+                f"Clone has {len(dirty)} uncommitted change(s): {shown}. "
+                "Commit/push them or pass --force to discard."
             )
         detached = _run(["git", "-C", str(check_root), "symbolic-ref", "-q", "HEAD"]).returncode != 0
         if detached:
@@ -568,7 +639,13 @@ def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
     else:
         shutil.rmtree(target)
         removed = str(target)
-    return {"removed": removed, "mode": marker.get("mode"), "branchKept": marker.get("branch")}
+    result = {"removed": removed, "mode": marker.get("mode"), "branchKept": marker.get("branch")}
+    if unity_metas:
+        result["discardedUnityMetas"] = unity_metas[:20]
+        result["discardedUnityMetaCount"] = len(unity_metas)
+        result["hint"] = ("These assets have no .meta in git; the clone's Editor made its own. "
+                          "Commit the source checkout's .meta files so every copy shares one GUID.")
+    return result
 
 
 def do_clone(args, _port=None) -> None:
