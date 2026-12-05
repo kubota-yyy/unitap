@@ -209,6 +209,7 @@ namespace Unitap
             _dispatcher.RegisterCommand("redo", new Commands.RedoCommand());
             _dispatcher.RegisterCommand("diagnose", new Commands.DiagnoseCommand());
             _dispatcher.RegisterCommand("capture", new Commands.CaptureCommand());
+            _dispatcher.RegisterCommand("exit", new Commands.ExitCommand());
         }
 
         static void Tick()

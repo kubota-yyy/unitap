@@ -937,6 +937,8 @@ def wait_for_result_file(args, port: int, status_fn=None, console_fn=None, now_f
 
 def do_wait_result(args, port: int) -> None:
     result = wait_for_result_file(args, port)
+    if getattr(args, "_wait_result_notes", None):
+        result["autoFilled"] = args._wait_result_notes
     response = {"ok": bool(result.get("done")), "result": result}
     if not response["ok"]:
         reason = result.get("reason", "unknown")

@@ -459,6 +459,7 @@ def relink(params):
 
 WRITTEN_DIRS = ("Assets", "ProjectSettings", "Packages")
 WRITTEN_LIMIT = 2000
+WRITTEN_DIR_LIMIT = 200
 
 
 def _meta_guid(path):
@@ -504,6 +505,7 @@ def written(params):
         return {"ok": True, "files": [], "since": None}
     since = float(previous["at"])
     files = []
+    changed_dirs = []
     truncated = False
     for top in WRITTEN_DIRS:
         base = project / top
@@ -511,6 +513,24 @@ def written(params):
             continue
         for folder, dirs, names in os.walk(str(base)):
             dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith("~")]
+            # A folder changed since the mark lost or gained entries: its listing shows what the Editor deleted
+            # or moved (a moved file keeps its old time, so the file walk alone misses it).
+            try:
+                folder_mtime = os.stat(folder).st_mtime
+            except OSError:
+                folder_mtime = 0
+            if since < folder_mtime < now + 3600 and len(changed_dirs) < WRITTEN_DIR_LIMIT:
+                entries = []
+                for name in sorted(dirs + names)[:WRITTEN_LIMIT]:
+                    if name.startswith(".") or name.endswith("~"):
+                        continue
+                    path = os.path.join(folder, name)
+                    entry = {"name": name, "dir": os.path.isdir(path) and not os.path.islink(path)}
+                    if name.endswith(".meta"):
+                        entry["guid"] = _meta_guid(path)
+                    entries.append(entry)
+                changed_dirs.append({"rel": os.path.relpath(folder, str(project)), "entries": entries,
+                                     "truncated": len(dirs) + len(names) > WRITTEN_LIMIT})
             for name in names:
                 if name.startswith(".") or name.endswith("~"):
                     continue
@@ -528,12 +548,59 @@ def written(params):
                     if name.endswith(".meta"):
                         entry["guid"] = _meta_guid(path)
                     files.append(entry)
-    return {"ok": True, "files": files, "since": since, "originAt": previous.get("originAt"),
+    return {"ok": True, "files": files, "dirs": changed_dirs, "since": since, "originAt": previous.get("originAt"),
             "truncated": truncated}
 
 
+def signature(path):
+    """What `watch` compares: [mtime, size] of a file, [newest entry mtime, entry count] of a folder, None if absent.
+
+    The local side computes the same from its copy; rsync -a keeps times, so a pulled copy matches its source.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    if not os.path.isdir(path):
+        return [int(stat.st_mtime), stat.st_size]
+    newest, count = int(stat.st_mtime), 0
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                count += 1
+                try:
+                    newest = max(newest, int(entry.stat(follow_symlinks=False).st_mtime))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return [newest, count]
+
+
+def watch(params):
+    """Wait here until one of the mirror paths differs from the caller's copy (or `timeout` passes).
+
+    check.py used to `remote pull` every second while a QA ran: one ssh + rsync each time, 58% of all unitap
+    calls in the history (11/20-12/05). One blocking call replaces those.
+    """
+    root = Path(str(params.get("root") or ""))
+    if not str(root).startswith(str(BASE) + "/"):
+        return {"ok": False, "error": {"code": "invalid_mirror", "message": "root outside the mirrors"}}
+    baseline = params.get("baseline") or {}
+    timeout = min(max(float(params.get("timeout") or 0), 0.0), 3600.0)
+    interval = min(max(float(params.get("interval") or 0.25), 0.05), 5.0)
+    started = time.time()
+    while True:
+        changed = [rel for rel, before in baseline.items()
+                   if ".." not in Path(rel).parts and signature(str(root / rel)) != before]
+        waited = round(time.time() - started, 2)
+        if changed or waited >= timeout:
+            return {"ok": True, "changed": changed, "waited": waited}
+        time.sleep(min(interval, max(0.0, timeout - waited)))
+
+
 ACTIONS = {"probe": probe, "claim": claim, "touch": touch, "release": release, "list": list_mirrors, "prune": prune,
-           "relink": relink, "reap": reap, "written": written}
+           "relink": relink, "reap": reap, "written": written, "watch": watch}
 
 
 def main(argv):

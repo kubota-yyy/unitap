@@ -278,6 +278,36 @@ def _wait_compile_before_quit(project_root: Path) -> None:
         time.sleep(1.0)
 
 
+def _ask_editor_exit(project_root: Path, running: list[dict]) -> list[int]:
+    """Ask the Editor to call EditorApplication.Exit and wait for it to go: the AppleEvent quit is ignored.
+
+    Returns the PIDs that exited, or [] when the Editor did not take the request (an older unitap package,
+    no heartbeat, a modal dialog) so the caller falls back to the AppleEvent/SIGTERM path.
+    """
+    from .transport import build_request, send_request_to_current_transport
+
+    hb = find_heartbeat(str(project_root))
+    if not hb or not check_heartbeat_fresh(hb):
+        return []
+    try:
+        response = send_request_to_current_transport(
+            str(project_root), build_request("exit", {}, 5000, False), timeout_s=8,
+            fallback_host="127.0.0.1", fallback_port=int(hb.get("port") or 0) or None)
+    except Exception:
+        return []
+    if not (isinstance(response, dict) and response.get("ok")):
+        return []
+    deadline = time.time() + float(os.environ.get("UNITAP_EDITOR_EXIT_WAIT_SECONDS", "30"))
+    while time.time() < deadline:
+        try:
+            if not list_unity_processes(project_root, strict=True):
+                return [p.get("pid") for p in running if p.get("pid")]
+        except UnityProcessListError:
+            return []
+        time.sleep(0.5)
+    return []
+
+
 def do_quit(args, _port=None) -> None:
     project_root = Path(args.project) if getattr(args, "project", None) else None
     if project_root is None:
@@ -301,6 +331,12 @@ def do_quit(args, _port=None) -> None:
         print_unitap_response(args, {"ok": True, "result": {"quit": False, "message": "Unity is not running for this project."}})
         return
     _wait_compile_before_quit(project_root)
+    exited = _ask_editor_exit(project_root, running)
+    if exited:
+        print(f"Quit Unity for {project_root}: {exited} (EditorApplication.Exit)", file=sys.stderr)
+        print_unitap_response(args, {"ok": True, "result": {"quit": True, "pids": exited, "projectPath": str(project_root),
+                                                             "how": "editor_exit"}})
+        return
     try:
         killed = kill_unity_processes(project_root, strict=True)
         remaining = list_unity_processes(project_root, strict=True)

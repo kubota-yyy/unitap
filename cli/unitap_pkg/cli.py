@@ -383,7 +383,8 @@ def build_parser():
         "wait_result",
         help="Wait for a QA script's done/fail file; stop early on console errors, Play Mode exit or stale progress",
     )
-    p_wait_result.add_argument("--done", required=True, help="File the script writes when it finished")
+    p_wait_result.add_argument("--done", default=None, help="File the script writes when it finished")
+    p_wait_result.add_argument("--run-dir", default=None, help="QA run folder: fills --done/--fail/--progress with its done.txt/failure.txt/progress.txt")
     p_wait_result.add_argument("--fail", default=None, help="File the script writes on failure (its text is returned)")
     p_wait_result.add_argument("--progress", default=None, help="File the script appends to while it runs")
     p_wait_result.add_argument("--after", type=float, default=None, help="Only accept markers modified at/after this Unix timestamp; record it before starting QA")
@@ -634,6 +635,31 @@ def brief_payload(data):
     return out
 
 
+def _fill_wait_result_args(args) -> list[str]:
+    """Fill what a wait_result call left out instead of refusing it (7 refusals in the history, 11/20-12/05)."""
+    notes = []
+    run_dir = getattr(args, "run_dir", None)
+    if run_dir:
+        for name, file in (("done", "done.txt"), ("fail", "failure.txt"), ("progress", "progress.txt")):
+            if not getattr(args, name):
+                setattr(args, name, os.path.join(run_dir, file))
+    if (args.stall or args.start_timeout) and not args.progress and args.done:
+        sibling = os.path.join(os.path.dirname(os.path.abspath(args.done)), "progress.txt")
+        if os.path.exists(sibling):
+            args.progress = sibling
+            notes.append(f"--progress {sibling} (next to --done)")
+        else:
+            if args.stall:
+                notes.append("--stall ignored: no --progress file")
+            if args.start_timeout:
+                notes.append("--start-timeout ignored: no --progress file")
+            args.stall = args.start_timeout = 0
+    if args.start_timeout and args.after is None:
+        args.after = time.time()
+        notes.append(f"--after {args.after:.0f} (now)")
+    return notes
+
+
 def main():
     if "--brief" in sys.argv[1:]:
         _main_brief()
@@ -769,9 +795,13 @@ def _main():
         if args.after is not None and (not math.isfinite(args.after) or not 0 <= args.after <= 253402300799):
             _print_cli_error(args, "invalid_wait_result_args", "--after must be a valid nonnegative Unix timestamp")
             sys.exit(1)
-        if (args.stall and not args.progress) or (args.start_timeout and (not args.progress or args.after is None)):
-            _print_cli_error(args, "invalid_wait_result_args", "--stall requires --progress; --start-timeout requires --progress and --after")
+        notes = _fill_wait_result_args(args)
+        if not args.done:
+            _print_cli_error(args, "invalid_wait_result_args", "wait_result needs --done <file> or --run-dir <QA run folder>")
             sys.exit(1)
+        for note in notes:
+            print(f"[unitap] wait_result: {note}", file=sys.stderr)
+        args._wait_result_notes = notes
     if not math.isfinite(args.lock_timeout) or args.lock_timeout <= 0:
         print("Error: --lock-timeout must be > 0", file=sys.stderr)
         sys.exit(1)
