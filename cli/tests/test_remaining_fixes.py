@@ -97,6 +97,27 @@ class MirrorDeletionTests(unittest.TestCase):
         self.assertIn("Assets/A/Old.cs.meta", found["delete"])
         self.assertEqual(sorted(found["movedIn"]), ["Assets/B/New.cs", "Assets/B/New.cs.meta"])
 
+    def test_move_conflict_protects_asset_and_meta_and_blocks_incoming_files(self):
+        dirs = self.listing({"name": "Kept.cs"}, {"name": "Kept.cs.meta", "guid": "bbb"},
+                            {"name": "New.cs"}, {"name": "New.cs.meta", "guid": "aaa"})
+        files = [{"rel": "Assets/A/New.cs"}, {"rel": "Assets/A/New.cs.meta", "guid": "aaa"}]
+        origin = time.time() + 60
+        listing = {"ok": True, "originAt": origin, "dirs": dirs, "files": files}
+        layout = {"project": self.project, "key": "k", "projectRel": "."}
+        state = {"label": "m1", "host": "h", "target": "h", "root": "/mirror"}
+        for name in ("Old.cs", "Old.cs.meta"):
+            path = self.project / "Assets/A" / name
+            os.utime(path, (origin + 1, origin + 1))
+            with patch.object(remote, "call_helper", return_value=listing), \
+                    patch.object(remote, "_tracked_in_head", return_value=set()), \
+                    patch.object(remote, "_guids_used_elsewhere", return_value=[]), \
+                    patch.object(remote, "_rsync") as pull, patch.object(remote, "_to_trash") as trash:
+                report = remote.write_back(layout, state, {}, "s")
+                pull.assert_not_called()
+                trash.assert_not_called()
+                self.assertIn("Assets/A/New.cs.meta", report["mirrorDeletesKept"])
+            os.utime(path, None)
+
     def test_truncated_listing_deletes_nothing(self):
         dirs = self.listing({"name": "Kept.cs"})
         dirs[0]["truncated"] = True
@@ -111,6 +132,20 @@ class MirrorDeletionTests(unittest.TestCase):
 
 
 class EditorExitTests(unittest.TestCase):
+    def test_quit_timeout_keeps_busy_editor(self):
+        args = SimpleNamespace(project="/p", json=True)
+        with patch.dict(os.environ, {"UNITAP_QUIT_COMPILE_WAIT_SECONDS": "0"}), \
+                patch.object(session_commands, "list_unity_processes", return_value=[{"pid": 5}]), \
+                patch.object(session_commands, "find_heartbeat", return_value={"isUpdating": True}), \
+                patch.object(session_commands, "check_heartbeat_fresh", return_value=True), \
+                patch.object(session_commands, "_ask_editor_exit") as exit_editor, \
+                patch.object(session_commands, "kill_unity_processes") as kill, \
+                patch.object(session_commands, "print_unitap_response") as response:
+            session_commands.do_quit(args)
+            exit_editor.assert_not_called()
+            kill.assert_not_called()
+            self.assertEqual("editor_busy", response.call_args.args[1]["error"]["code"])
+
     def test_exit_request_then_waits_for_the_process(self):
         lists = iter([[{"pid": 5}], []])
         with patch.object(session_commands, "find_heartbeat", return_value={"port": 1}), \

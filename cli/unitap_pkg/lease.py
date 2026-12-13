@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .editor_lock import _EditorOperationFileLock, _editor_operation_dir
+from .editor_lock import _EditorOperationFileLock, _editor_operation_dir, get_editor_operation_lock_snapshot
 
 LEASE_FILE_NAME = ".session-lease.json"
 LEASE_LOCK_NAME = ".session-lease.lock"
@@ -146,8 +146,14 @@ def acquire_lease(
     while True:
         with _lease_file_guard(project_root):
             current = read_lease(project_root)
+            operation = get_editor_operation_lock_snapshot(project_root) or {}
+            operator = operation.get("holder") or {}
             if lease_is_active(current) and current.get("owner") != owner:
                 holder = current
+                message = "Another session holds the Unity Editor lease for this project."
+            elif operation.get("held") and operator.get("session") != owner:
+                holder = operator
+                message = "Another session is operating the Unity Editor for this project."
             else:
                 now = _now()
                 renewing = lease_is_active(current) and current.get("owner") == owner
@@ -165,7 +171,7 @@ def acquire_lease(
                 return lease
         if not wait or time.monotonic() >= deadline:
             raise EditorLeasedError(
-                "Another session holds the Unity Editor lease for this project.",
+                message,
                 {"holder": holder, "requestedBy": owner, "waitedSeconds": round(time.monotonic() - started, 3),
                  "hint": "Use a cloned project for parallel work, or increase --lock-timeout for a planned wait."},
             )

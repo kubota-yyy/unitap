@@ -35,6 +35,15 @@ def _out(cmd, timeout=8):
     return result.stdout if result.returncode == 0 else ""
 
 
+def project_path_from_command(command):
+    # ps drops quotes. An existing prefix (Game) is not the project path (Game Copy).
+    match = re.search(r"""(?:^|\s)--?projectpath(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(.+?)(?=\s+--?[A-Za-z]|$))""",
+                      command, re.I)
+    if match:
+        return (match[1] or match[2] or match[3]).strip()
+    return None
+
+
 def unity_editors():
     """Running Unity Editors (AssetImportWorkers excluded), with their -projectPath."""
     editors = []
@@ -47,11 +56,10 @@ def unity_editors():
             continue
         if "-adb2" in command and "-batchMode" in command and "Worker" in command:
             continue
-        project = re.search(r"-projectPath\s+(.+?)(?=\s+-[A-Za-z]|$)", command, re.I)
         editors.append({
             "pid": int(match.group(1)),
             "rssBytes": int(match.group(2)) * 1024,
-            "projectPath": project.group(1).strip().strip('"') if project else None,
+            "projectPath": project_path_from_command(command),
             "batchMode": "-batchmode" in command.lower(),
         })
     return editors

@@ -306,6 +306,39 @@ class HelperMirrorTests(unittest.TestCase):
         owner.write_text(json.dumps(data))
         self.assertEqual(first["label"], remote_helper.claim({"key": "k", "session": "b"})["label"])
 
+    def test_busy_expired_mirror_is_never_reclaimed_or_pruned(self):
+        first = remote_helper.claim({"key": "k", "session": "a"})
+        label = first["label"]
+        owner = remote_helper._owner_path("k", label)
+        data = json.loads(owner.read_text())
+        data["updatedAt"] = 1
+        owner.write_text(json.dumps(data))
+        ps = f"500 python3 {first['root']}/unitap/cli/unitap.py wait_result"
+        with patch.object(remote_helper, "_out", return_value=ps), patch.object(remote_helper, "_quit_editor") as quit_editor:
+            self.assertEqual([], remote_helper.prune({"days": -1, "dryRun": True})["removed"])
+            second = remote_helper.claim({"key": "k", "session": "b", "label": label})
+            self.assertNotEqual(label, second["label"])
+            quit_editor.assert_not_called()
+            self.assertEqual("a", json.loads(owner.read_text())["session"])
+
+    def test_batch_or_unconfirmed_exit_preserves_owner(self):
+        first = remote_helper.claim({"key": "k", "session": "a"})
+        label = first["label"]
+        owner = remote_helper._owner_path("k", label)
+        data = json.loads(owner.read_text())
+        data["updatedAt"] = 1
+        owner.write_text(json.dumps(data))
+        for batch in (True, False):
+            editors = [{"projectPath": first["root"], "pid": 12, "batchMode": batch}]
+            with patch.object(remote_helper, "unity_editors", return_value=editors), \
+                    patch.object(remote_helper, "_quit_editor", return_value=False) as stop:
+                self.assertFalse(remote_helper.release({"key": "k", "label": label, "session": "a", "quit": True})["ok"])
+                self.assertEqual([], remote_helper.reap({})["reaped"])
+                result = remote_helper.claim({"key": "k", "session": str(batch), "label": label})
+                self.assertNotEqual(label, result["label"])
+                self.assertTrue(owner.exists())
+                self.assertEqual(not batch, stop.called)
+
     def test_mirror_editor_matches_project_at_mirror_root_or_below(self):
         editors = [{"pid": 1, "projectPath": "/b/k/m1"}, {"pid": 2, "projectPath": "/b/k/m2/rwd-unity"},
                    {"pid": 3, "projectPath": "/b/k/m10"}]

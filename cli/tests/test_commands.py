@@ -11,6 +11,28 @@ from unitap_pkg import commands, transport
 
 
 class CommandTests(unittest.TestCase):
+    def test_lost_reply_does_not_replay_mutating_request(self):
+        request = transport.build_request("execute_menu", {}, retryable=False)
+        with patch.object(transport, "send_request_to_current_transport", side_effect=TimeoutError("lost")) as send, \
+                patch.object(transport, "find_heartbeat", return_value={"port": 1}), \
+                patch.object(transport, "wait_for_connection", return_value={"port": 1}) as wait:
+            with self.assertRaisesRegex(ConnectionError, "not replayed"):
+                transport.send_with_retry("localhost", 1, request, 1, "/p", exit_on_error=False)
+            self.assertEqual(1, send.call_count)
+            wait.assert_not_called()
+
+    def test_read_reconnects_only_between_attempts(self):
+        request = transport.build_request("status")
+        original = request.copy()
+        with patch.object(transport, "send_request_to_current_transport", side_effect=TimeoutError("lost")) as send, \
+                patch.object(transport, "find_heartbeat", return_value={"port": 1}), \
+                patch.object(transport, "wait_for_connection", return_value={"port": 1}) as wait:
+            with self.assertRaises(ConnectionError):
+                transport.send_with_retry("localhost", 1, request, 1, "/p", exit_on_error=False)
+            self.assertEqual(3, len({c.args[1]["requestId"] for c in send.call_args_list}))
+            self.assertEqual(2, wait.call_count)
+            self.assertEqual(original, request)
+
     def test_compile_recovery_accepts_null_result_and_file_transport(self):
         rejected = {"ok": False, "result": None, "error": {"code": "precondition_failed"}}
         completed = {"ok": True, "result": {"status": "completed"}, "error": None}

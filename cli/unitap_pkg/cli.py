@@ -23,7 +23,6 @@ from .editor_lock import (
     build_editor_lock_metadata,
     command_requires_editor_lock,
     editor_operation_lock,
-    get_editor_operation_lock_snapshot,
 )
 from .heartbeat import check_heartbeat_fresh, find_heartbeat
 from .project import ProjectResolutionError, resolve_project_root
@@ -259,6 +258,53 @@ def _update_play_owner(args, project_root: Path | None) -> None:
         response = getattr(args, "_last_unitap_response", None)
         if isinstance(response, dict) and response.get("launched"):
             clear_play_owner(project_root)
+
+
+@contextlib.contextmanager
+def _command_guard(args, project):
+    if not command_requires_editor_lock(args):
+        yield
+        return
+    # A launch never queues another restart behind a launch already in progress.
+    wait = args.command != "launch" and args.wait_lock
+    args._lock_metadata = build_editor_lock_metadata(args, project)
+    with editor_operation_lock(project, args._lock_metadata, wait=wait, timeout_s=float(args.lock_timeout) if wait else 0):
+        # A lease can change during heartbeat recovery or the lock wait. Never wait while holding the lock.
+        if not getattr(args, "ignore_lease", False):
+            owner = resolve_session_owner()
+            wait_for_foreign_lease(project, owner, wait=False, timeout_s=0)
+            touch_lease_if_owned(project, owner)
+        yield
+
+
+def _dispatch_command(args, handler, port, project, started_at):
+    """One lock, exit code and history path for local, extension and connected commands."""
+    try:
+        with _command_guard(args, project):
+            handler(args, port)
+            _update_play_owner(args, project)
+        args._command_exit_code = 0
+    except (EditorOperationBusyError, EditorLeasedError) as ex:
+        holder = ex.details.get("holder") or {}
+        if isinstance(ex, EditorOperationBusyError) and args.command == "launch" and holder.get("command") == "launch":
+            args._last_unitap_response = {
+                "ok": True, "launched": False, "alreadyRestarting": True,
+                "message": "Unity launch is already in progress for this project. Skipped to avoid concurrent restarts.",
+                "projectPath": str(project), "holder": holder,
+            }
+            print(json.dumps(args._last_unitap_response, indent=2, ensure_ascii=False))
+            args._command_exit_code = 0
+        else:
+            _print_cli_error(args, ex.code, ex.message, ex.details)
+            args._command_exit_code = 1
+            sys.exit(1)
+    except SystemExit as ex:
+        args._command_exit_code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
+        raise
+    finally:
+        # The outer dialog guard owns the history row for a blocking dialog.
+        if getattr(args, "_command_exit_code", None) is not None:
+            _record_command_history(args, started_at)
 
 
 def build_parser():
@@ -880,114 +926,21 @@ def _main():
     if args.command not in _NO_DIALOG_WATCH_COMMANDS:
         dismiss_startup_dialogs_async(timeout_seconds=_known_dialog_dismiss_timeout_seconds(args))
 
-    lock_context = contextlib.nullcontext()
     if command_requires_editor_lock(args):
         if resolved_project is None:
-            _print_cli_error(
-                args,
-                "project_not_found",
-                "Unity project not found for editor operation lock.",
-                {"command": args.command},
-            )
+            _print_cli_error(args, "project_not_found", "Unity project not found for editor operation lock.",
+                             {"command": args.command})
             sys.exit(1)
-        metadata = build_editor_lock_metadata(args, resolved_project)
-        setattr(args, "_lock_metadata", metadata)
-        lock_context = editor_operation_lock(
-            resolved_project,
-            metadata,
-            wait=bool(args.wait_lock),
-            timeout_s=float(args.lock_timeout),
-        )
         _enforce_session_lease(args, resolved_project, command_started_at)
 
-    # Commands that don't need heartbeat
-    if args.command == "launch":
-        # 複数 session から同時に launch --restart が飛んでくると、デフォルトの
-        # --wait-lock のせいで「前の launch を待ってからまた
-        # kill→relaunch」と再起動ループになる。launch だけは wait=False で扱い、
-        # 既に launch 中ならその場で alreadyRestarting を返してスキップする。
-        def _emit_already_restarting(holder: dict | None) -> None:
-            payload = {
-                "ok": True,
-                "launched": False,
-                "alreadyRestarting": True,
-                "message": "Unity launch is already in progress for this project. Skipped to avoid concurrent restarts.",
-                "projectPath": str(resolved_project) if resolved_project else None,
-                "holder": holder,
-            }
-            setattr(args, "_last_unitap_response", payload)
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-            setattr(args, "_command_exit_code", 0)
-            _record_command_history(args, command_started_at)
-
-        if resolved_project is not None:
-            pre_snapshot = get_editor_operation_lock_snapshot(resolved_project)
-            if pre_snapshot and pre_snapshot.get("held"):
-                pre_holder = pre_snapshot.get("holder") or {}
-                if pre_holder.get("command") == "launch":
-                    _emit_already_restarting(pre_holder)
-                    return
-
-        if resolved_project is not None:
-            launch_metadata = build_editor_lock_metadata(args, resolved_project)
-            setattr(args, "_lock_metadata", launch_metadata)
-            launch_lock_context = editor_operation_lock(
-                resolved_project,
-                launch_metadata,
-                wait=False,
-                timeout_s=0.0,
-            )
-        else:
-            launch_lock_context = contextlib.nullcontext()
-
-        try:
-            with launch_lock_context:
-                dispatch_table["launch"](args, None)
-            setattr(args, "_command_exit_code", 0)
-            _update_play_owner(args, resolved_project)
-        except EditorOperationBusyError as ex:
-            details = ex.details if isinstance(ex.details, dict) else {}
-            busy_holder = details.get("holder") if isinstance(details, dict) else None
-            if isinstance(busy_holder, dict) and busy_holder.get("command") == "launch":
-                _emit_already_restarting(busy_holder)
-                return
-            _print_cli_error(args, ex.code, ex.message, ex.details)
-            setattr(args, "_command_exit_code", 1)
-            _record_command_history(args, command_started_at)
-            sys.exit(1)
-        _record_command_history(args, command_started_at)
-        return
-
-    if args.command == "focus":
-        dispatch_table["focus"](args, None)
-        setattr(args, "_command_exit_code", 0)
-        _record_command_history(args, command_started_at)
-        return
-
-    if getattr(args, "_skip_heartbeat", False):
+    if args.command in ("launch", "focus") or getattr(args, "_skip_heartbeat", False):
         handler = dispatch_table.get(args.command)
         if handler is None:
             _print_cli_error(args, "unknown_command", f"Unknown command: {args.command}")
-            setattr(args, "_command_exit_code", 1)
+            args._command_exit_code = 1
             _record_command_history(args, command_started_at)
             sys.exit(1)
-        try:
-            with lock_context:
-                handler(args, None)
-            setattr(args, "_command_exit_code", 0)
-            _update_play_owner(args, resolved_project)
-        except EditorOperationBusyError as ex:
-            _print_cli_error(args, ex.code, ex.message, ex.details)
-            setattr(args, "_command_exit_code", 1)
-            _record_command_history(args, command_started_at)
-            sys.exit(1)
-        except SystemExit as ex:
-            code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
-            setattr(args, "_command_exit_code", code)
-            _record_command_history(args, command_started_at)
-            raise
-        _record_command_history(args, command_started_at)
-        return
+        return _dispatch_command(args, handler, None, resolved_project, command_started_at)
 
     # --- Pre-heartbeat hooks (extensions can add watchdog recovery here) ---
     pre_heartbeat_hook = None
@@ -1152,42 +1105,5 @@ def _main():
 
     port = int(heartbeat.get("port") or 0)
 
-    # --- Command dispatch ---
-    handler = dispatch_table.get(args.command)
-    if handler:
-        try:
-            with lock_context:
-                handler(args, port)
-            setattr(args, "_command_exit_code", 0)
-            _update_play_owner(args, resolved_project)
-        except EditorOperationBusyError as ex:
-            _print_cli_error(args, ex.code, ex.message, ex.details)
-            setattr(args, "_command_exit_code", 1)
-            _record_command_history(args, command_started_at)
-            sys.exit(1)
-        except SystemExit as ex:
-            code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
-            setattr(args, "_command_exit_code", code)
-            _record_command_history(args, command_started_at)
-            raise
-        _record_command_history(args, command_started_at)
-        return
-
-    # Fallback: sync command (extensions can override via _sync_command key)
-    sync_handler = dispatch_table.get("_sync_command", do_sync_command)
-    try:
-        with lock_context:
-            sync_handler(args, port)
-        setattr(args, "_command_exit_code", 0)
-        _update_play_owner(args, resolved_project)
-    except EditorOperationBusyError as ex:
-        _print_cli_error(args, ex.code, ex.message, ex.details)
-        setattr(args, "_command_exit_code", 1)
-        _record_command_history(args, command_started_at)
-        sys.exit(1)
-    except SystemExit as ex:
-        code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
-        setattr(args, "_command_exit_code", code)
-        _record_command_history(args, command_started_at)
-        raise
-    _record_command_history(args, command_started_at)
+    handler = dispatch_table.get(args.command) or dispatch_table.get("_sync_command", do_sync_command)
+    _dispatch_command(args, handler, port, resolved_project, command_started_at)

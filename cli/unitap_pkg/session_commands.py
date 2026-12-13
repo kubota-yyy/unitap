@@ -156,6 +156,7 @@ def collect_editors() -> list[dict]:
                     "port": hb.get("port"),
                     "isPlaying": hb.get("isPlaying"),
                     "isCompiling": hb.get("isCompiling"),
+                    "isUpdating": hb.get("isUpdating"),
                     "unityVersion": hb.get("unityVersion"),
                 }
             lock = get_editor_operation_lock_snapshot(root)
@@ -210,6 +211,8 @@ def _left_open_blockers(entry: dict, root: Path | None) -> list[str]:
         blockers.append("operation_lock")
     if (entry.get("heartbeat") or {}).get("isCompiling"):
         blockers.append("compiling")
+    if (entry.get("heartbeat") or {}).get("isUpdating"):
+        blockers.append("updating")
     idle = entry.get("idleMinutes")
     uptime = entry.get("uptimeMinutes")
     if idle is None:
@@ -263,19 +266,24 @@ def do_editors(args, _port=None) -> None:
     }})
 
 
-def _wait_compile_before_quit(project_root: Path) -> None:
+def _wait_compile_before_quit(project_root: Path) -> bool:
     """quit ends in SIGTERM when Unity ignores the AppleEvent; do not cut a compile or import in half."""
     limit = float(os.environ.get("UNITAP_QUIT_COMPILE_WAIT_SECONDS", "120"))
-    deadline = time.time() + max(0.0, limit)
+    deadline = time.monotonic() + max(0.0, limit)
     noted = False
-    while time.time() < deadline:
+    while True:
         hb = find_heartbeat(str(project_root))
-        if not hb or not check_heartbeat_fresh(hb) or not (hb.get("isCompiling") or hb.get("isUpdating")):
-            return
+        if not hb or not check_heartbeat_fresh(hb):
+            return not noted
+        if not (hb.get("isCompiling") or hb.get("isUpdating")):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         if not noted:
             print("[unitap] the Editor is compiling/importing; waiting for it before quitting", file=sys.stderr, flush=True)
             noted = True
-        time.sleep(1.0)
+        time.sleep(min(1.0, remaining))
 
 
 def _ask_editor_exit(project_root: Path, running: list[dict]) -> list[int]:
@@ -330,7 +338,11 @@ def do_quit(args, _port=None) -> None:
             return
         print_unitap_response(args, {"ok": True, "result": {"quit": False, "message": "Unity is not running for this project."}})
         return
-    _wait_compile_before_quit(project_root)
+    if not _wait_compile_before_quit(project_root):
+        print_unitap_response(args, {"ok": False, "error": {
+            "code": "editor_busy", "message": "Compile/import completion not confirmed. Editor left running.",
+        }})
+        return
     exited = _ask_editor_exit(project_root, running)
     if exited:
         print(f"Quit Unity for {project_root}: {exited} (EditorApplication.Exit)", file=sys.stderr)

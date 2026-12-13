@@ -3,12 +3,13 @@ import platform
 import json
 import re
 import signal
-import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from .remote_helper import project_path_from_command as _extract_project_path_from_command
 
 
 def get_expected_build_target(project_root: Path) -> str | None:
@@ -415,44 +416,6 @@ def _normalize_path_for_compare(path: str | Path | None) -> str | None:
     if platform.system().lower() == "windows":
         normalized = normalized.lower()
     return normalized
-
-
-_PROJECT_FLAGS = ("-projectPath", "--projectPath", "-projectpath", "--projectpath")
-
-
-def _extract_project_path_from_command(command: str) -> str | None:
-    # ps は引数を quote しないため、空白を含むパスでは shlex が分割してしまう。
-    # まず shlex で読み、実在しなければ「次の -flag まで」を 1 つのパスとして読む。
-    shlex_value = None
-    try:
-        args = shlex.split(command)
-    except ValueError:
-        args = []
-
-    for idx, token in enumerate(args):
-        if token in _PROJECT_FLAGS:
-            if idx + 1 < len(args):
-                shlex_value = args[idx + 1]
-                break
-            continue
-        for flag in _PROJECT_FLAGS:
-            prefix = f"{flag}="
-            if token.startswith(prefix) and token[len(prefix):]:
-                shlex_value = token[len(prefix):]
-                break
-        if shlex_value:
-            break
-
-    if shlex_value and Path(shlex_value).exists():
-        return shlex_value
-
-    match = re.search(r"(?:^|\s)--?projectpath[= ](?P<path>.+?)(?=\s+-[A-Za-z]|$)", command, re.IGNORECASE)
-    if match:
-        spaced_value = match.group("path").strip().strip("\"'")
-        if spaced_value and Path(spaced_value).exists():
-            return spaced_value
-
-    return shlex_value
 
 
 def _is_unity_editor_command(command: str) -> bool:

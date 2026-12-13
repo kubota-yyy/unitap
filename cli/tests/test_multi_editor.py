@@ -45,6 +45,15 @@ class ProjectMatchTests(unittest.TestCase):
             command = f"/x/Unity.app/Contents/MacOS/Unity -projectpath {game} -useHub -hubIPC"
             self.assertTrue(unity._command_matches_project(command, game))
 
+    def test_existing_shorter_project_never_matches_spaced_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = _make_project(Path(tmp) / "Game")
+            sibling = _make_project(Path(tmp) / "Game Copy")
+            for arg in (f'-projectPath {sibling}', f'--projectPath={sibling}', f'-projectPath "{sibling}"'):
+                command = f"Unity {arg} --someFlag"
+                self.assertFalse(unity._command_matches_project(command, game))
+                self.assertTrue(unity._command_matches_project(command, sibling))
+
     def test_focus_does_not_fall_back_to_another_projects_editor(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = _make_project(Path(tmp) / "game")
@@ -228,6 +237,29 @@ class LaunchCoexistenceTests(unittest.TestCase):
 
 
 class LeaseTests(unittest.TestCase):
+    def test_lease_taken_after_preflight_blocks_dispatch(self):
+        from unitap_pkg import cli
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"UNITAP_SESSION": "a"}):
+            project = _make_project(Path(tmp) / "Game")
+            args = argparse.Namespace(project=str(project), command="quit", json=True, wait_lock=True, lock_timeout=1)
+            cli._enforce_session_lease(args, project, 0)
+            lease.acquire_lease(project, "b")
+            handler = Mock()
+            with patch.object(cli, "_record_command_history") as history, redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                cli._dispatch_command(args, handler, None, project, 0)
+            handler.assert_not_called()
+            history.assert_called_once()
+            self.assertEqual("editor_leased", args._last_unitap_response["error"]["code"])
+            self.assertFalse(editor_lock.is_editor_operation_locked(project))
+
+    def test_cannot_reserve_editor_during_another_sessions_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = _make_project(Path(tmp) / "Game")
+            with editor_lock.editor_operation_lock(project, {"session": "a"}, wait=False, timeout_s=0):
+                with self.assertRaises(lease.EditorLeasedError):
+                    lease.acquire_lease(project, "b")
+                self.assertEqual("a", lease.acquire_lease(project, "a")["owner"])
+
     def test_lease_guard_timeout_never_enters_unprotected_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = _make_project(Path(tmp) / "game")
