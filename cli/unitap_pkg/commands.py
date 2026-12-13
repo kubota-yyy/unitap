@@ -1491,7 +1491,7 @@ def _tool_exec_alias_error(tool_name: str, tool_params: dict) -> dict | None:
 def do_sync_command(args, port: int) -> None:
     """Synchronous command dispatcher for simple request-response commands."""
     params = {}
-    retryable = True
+    retryable = args.command in {"status", "read_console", "tool_list"}
     timeout_ms = DEFAULT_TIMEOUT_MS
 
     if args.command == "execute_menu":
@@ -1499,7 +1499,6 @@ def do_sync_command(args, port: int) -> None:
         _check_qa_repeat(args, args.menuPath)
         params = {"menuPath": args.menuPath}
         timeout_ms = int(getattr(args, "timeout_ms", timeout_ms) or timeout_ms)
-        retryable = False
     elif args.command == "read_console":
         params = {"limit": args.limit}
         if args.type:
@@ -1534,16 +1533,13 @@ def do_sync_command(args, port: int) -> None:
         timeout_ms = int(getattr(args, "timeout_ms", DEFAULT_TIMEOUT_MS) or DEFAULT_TIMEOUT_MS)
         if timeout_ms == DEFAULT_TIMEOUT_MS:
             timeout_ms = LONG_RUNNING_TOOL_TIMEOUTS_MS.get(args.tool, timeout_ms)
-        retryable = False
     elif args.command == "save_scene":
         params = {"all": args.all}
-        retryable = False
     elif args.command == "reimport":
         params = {
             "paths": list(args.paths),
             "recursive": bool(getattr(args, "recursive", True)),
         }
-        retryable = False
 
     req = build_request(args.command, params, timeout_ms, retryable)
 

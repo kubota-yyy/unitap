@@ -575,6 +575,14 @@ def anchor_links(layout: dict) -> list[list[str]]:
     return links
 
 
+@contextlib.contextmanager
+def _rsync_listing(paths):
+    with tempfile.NamedTemporaryFile(mode="w", prefix="unitap-rsync-", suffix=".txt", encoding="utf-8") as listing:
+        listing.writelines(path + "\n" for path in paths)
+        listing.flush()
+        yield listing.name
+
+
 def sync_tree(layout: dict, target: str, root: str, links: list[list[str]] | None = None) -> list[str]:
     synced = []
     for item in layout["items"]:
@@ -582,16 +590,12 @@ def sync_tree(layout: dict, target: str, root: str, links: list[list[str]] | Non
         if item["dir"]:
             excludes = layout["excludes"] if item["path"] == layout["project"] else [".git", ".DS_Store"]
             args = ["-a", "--delete", *[f"--exclude={e}" for e in excludes]]
-            if links and item["path"] == layout["project"]:
-                # Excluded entries are neither copied nor deleted, so the relinked mirror links stay put.
-                listing = Path(tempfile.mkstemp(prefix="unitap-links-", suffix=".txt")[1])
-                listing.write_text("".join(f"/{rel}\n" for rel, _ in links), encoding="utf-8")
-                args.append(f"--exclude-from={listing}")
-            try:
+            # Excluded entries are neither copied nor deleted, so the relinked mirror links stay put.
+            omit = links if item["path"] == layout["project"] else None
+            with (_rsync_listing("/" + rel for rel, _ in omit) if omit else contextlib.nullcontext()) as listing:
+                if listing:
+                    args.append(f"--exclude-from={listing}")
                 _rsync([*args, str(item["path"]) + "/", remote + "/"])
-            finally:
-                if links and item["path"] == layout["project"]:
-                    listing.unlink(missing_ok=True)
         else:
             _rsync(["-a", str(item["path"]), remote])
         synced.append(item["rel"])
@@ -714,23 +718,15 @@ def _guids_used_elsewhere(project: Path, metas: dict[str, str], ignore: set[str]
         patterns += ["-e", f"guid: {guid}"]
     try:
         # submodule.recurse=true (common in these repos) makes git refuse --untracked
-        result = subprocess.run(["git", "-c", "submodule.recurse=false", "-C", str(project), "grep", "-l",
+        result = subprocess.run(["git", "-c", "submodule.recurse=false", "-C", str(project), "grep", "-lz",
                                  "--untracked", "-F", *patterns,
                                  "--", "*.meta"], capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return list(metas)  # cannot tell: treat all as moved, so nothing is duplicated
     if result.returncode not in (0, 1):
         return list(metas)
-    holders = [line for line in result.stdout.splitlines() if line and line not in ignore]
-    used = set()
-    for holder in holders:
-        try:
-            head = (project / holder).read_text(encoding="utf-8", errors="replace")[:400]
-        except OSError:
-            continue
-        for guid in metas.values():
-            if f"guid: {guid}" in head:
-                used.add(guid)
+    # NUL separation keeps non-ASCII paths intact. Only a meta's own GUID counts, not references.
+    used = {_meta_guid_here(project / path) for path in result.stdout.split("\0") if path and path not in ignore}
     return [rel for rel, guid in metas.items() if guid in used]
 
 
@@ -745,12 +741,11 @@ def _newest_local_change(path: Path) -> float:
         return max(st.st_mtime, st.st_ctime)
     newest = stamp(path)
     if path.is_dir() and not path.is_symlink():
-        for folder, dirs, names in os.walk(path):
+        def unreadable(error):
+            raise error
+        for folder, dirs, names in os.walk(path, onerror=unreadable):
             for name in dirs + names:
-                try:
-                    newest = max(newest, stamp(Path(folder) / name))
-                except OSError:
-                    pass
+                newest = max(newest, stamp(Path(folder) / name))
     return newest
 
 
@@ -773,6 +768,14 @@ def _sync_excluded(rel: str, excludes: list[str]) -> bool:
     return False
 
 
+def _asset_path(rel: str) -> str:
+    return rel.removesuffix(".meta")
+
+
+def _under_asset(rel: str, blocked: set[str]) -> bool:
+    return _asset_path(rel) in blocked or any(str(parent) in blocked for parent in Path(rel).parents)
+
+
 def mirror_deletions(project: Path, dirs: list[dict], origin_at: float, excludes: list[str] | None = None) -> dict:
     """What the mirror's Editor deleted or moved under Assets/, from the listings of the folders it changed.
 
@@ -780,7 +783,7 @@ def mirror_deletions(project: Path, dirs: list[dict], origin_at: float, excludes
     was last brought level (then it is new here, or edited here, and stays). A mirror entry this folder lacks
     is brought back only when its .meta has the GUID of one deleted here: the Editor moved it.
     """
-    gone, kept, changed_here, arrived_metas, arrived_dirs = [], [], [], {}, set()
+    gone, kept, protected, arrived_metas, arrived_dirs = [], [], set(), {}, set()
     for folder in dirs:
         rel_dir = folder.get("rel") or ""
         if not (rel_dir == "Assets" or rel_dir.startswith("Assets/")) or folder.get("truncated"):
@@ -798,34 +801,43 @@ def mirror_deletions(project: Path, dirs: list[dict], origin_at: float, excludes
                 continue
             path = local_dir / name
             rel = f"{rel_dir}/{name}"
-            if _sync_excluded(rel, excludes or []):
-                continue
+            asset = _asset_path(rel)
             try:
-                if path.is_symlink() or _newest_local_change(path) > origin_at:
-                    changed_here.append(rel)  # new or edited here since the mirror was brought level
-                    continue
+                if _sync_excluded(rel, excludes or []) or path.is_symlink() or _newest_local_change(path) > origin_at:
+                    protected.add(asset)
+                else:
+                    gone.append(rel)
             except OSError:
-                continue
-            gone.append(rel)
+                protected.add(asset)
         for name, entry in mirror.items():
-            if name not in here and name.endswith(".meta") and entry.get("guid"):
+            if name.endswith(".meta") and entry.get("guid"):
                 arrived_metas[f"{rel_dir}/{name}"] = entry["guid"]
             if name not in here and entry.get("dir"):
                 arrived_dirs.add(f"{rel_dir}/{name}")
-    gone_guids = {}
+    # Treat a Unity asset and its .meta as one unit, even if only one side changed here.
+    sources = {}
     for rel in gone:
         if rel.endswith(".meta"):
             guid = _meta_guid_here(project / rel)
             if guid:
-                gone_guids[guid] = rel
-    kept_guids = {_meta_guid_here(project / rel) for rel in changed_here if rel.endswith(".meta")} - {None}
+                sources[guid] = _asset_path(rel)
+    for asset in protected:
+        guid = _meta_guid_here(project / (asset + ".meta"))
+        if guid:
+            sources[guid] = asset
     moved_in = []
     for rel, guid in arrived_metas.items():
-        if guid in gone_guids:
-            moved_in.append(rel)
-            moved_in.append(rel[: -len(".meta")])
-        elif guid in kept_guids:
-            kept.append(rel)  # moved in the mirror, but changed here: leave both to the person
+        source = sources.get(guid)
+        if source is None:
+            continue
+        target = _asset_path(rel)
+        if (source in protected or os.path.lexists(project / target) or os.path.lexists(project / rel)
+                or _sync_excluded(target, excludes or []) or _sync_excluded(rel, excludes or [])):
+            protected.add(source)
+            kept.append(rel)
+        else:
+            moved_in.extend([rel, target])
+    gone = [rel for rel in gone if _asset_path(rel) not in protected]
     return {"delete": gone, "kept": kept, "movedIn": moved_in,
             "movedInDirs": [rel for rel in moved_in if rel in arrived_dirs]}
 
@@ -873,11 +885,14 @@ def write_back(layout: dict, state: dict, config: dict, session: str) -> dict:
         report["mirrorDeletesSkipped"] = (f"{len(removed['delete'])} entries deleted or moved in the mirror; too "
                                           f"many to apply safely, e.g. {removed['delete'][0]}")
         removed = {"delete": [], "kept": removed["kept"], "movedIn": [], "movedInDirs": []}
+    blocked = {_asset_path(rel) for rel in removed["kept"]}
     candidates, others, conflicts = [], [], []
     for item in files:
         rel = item["rel"]
         if not rel.startswith("Assets/"):
             others.append(rel)
+            continue
+        if blocked and _under_asset(rel, blocked):
             continue
         local = project / rel
         try:
@@ -887,27 +902,32 @@ def write_back(layout: dict, state: dict, config: dict, session: str) -> dict:
         if stat is not None:
             if stat.st_size == item["size"] and abs(stat.st_mtime - item["mtime"]) < 1:
                 continue  # already the same
-            if stat.st_mtime > float(origin_at):
+            if max(stat.st_mtime, stat.st_ctime) > float(origin_at):
                 conflicts.append(rel)
                 continue
         candidates.append(rel)
+    candidates.extend(rel for rel in removed["movedIn"] if rel not in candidates)
     missing = [rel for rel in candidates if not (project / rel).exists()]
     deleted_here = _tracked_in_head(project, missing)
-    pull = [rel for rel in candidates if rel not in deleted_here]
+    blocked.update(_asset_path(rel) for rel in deleted_here)
+    pull = [rel for rel in candidates if not blocked or not _under_asset(rel, blocked)]
     # A new .meta whose GUID another .meta here already has means the mirror's Editor moved or renamed the
     # asset; bringing back only the new path would leave two assets with one GUID.
     guids = {item["rel"]: item.get("guid") for item in files if item.get("guid")}
     new_metas = {rel: guids[rel] for rel in pull if rel.endswith(".meta") and rel in guids and rel in missing}
     moved = _guids_used_elsewhere(project, new_metas, ignore=set(removed["delete"]))
     if moved:
-        drop = set(moved)
-        drop |= {rel[: -len(".meta")] for rel in moved}
-        drop |= {rel for rel in pull if any(rel.startswith(m[: -len(".meta")] + "/") for m in moved)}
-        pull = [rel for rel in pull if rel not in drop]
+        blocked.update(_asset_path(rel) for rel in moved)
+        pull = [rel for rel in pull if not _under_asset(rel, blocked)]
         report["mirrorMoves"] = sorted(moved)[:MAX_PULLED_PATHS]
         print(f"[unitap] the {state['host']} Editor seems to have moved {len(moved)} asset(s) (same GUID at a new "
               f"path, e.g. {sorted(moved)[0]}); not brought back, move them here yourself", file=sys.stderr, flush=True)
-    pull += [rel for rel in removed["movedIn"] if rel not in pull]
+    if not set(removed["movedIn"]).issubset(pull):
+        # A destination deleted here or ambiguous GUID invalidates the move. Keep both sides untouched.
+        skipped = {_asset_path(rel) for rel in removed["movedIn"]}
+        pull = [rel for rel in pull if not _under_asset(rel, skipped)]
+        removed["delete"] = []
+        report["mirrorDeletesSkipped"] = "A move destination conflicts with local files; no mirror removals applied."
     if len(pull) > WRITE_BACK_LIMIT:
         report["writeBackSkipped"] = (f"{len(pull)} files written in the mirror; too many to bring back safely. "
                                       "Check what the menu did, then `remote pull <paths>`.")
@@ -915,12 +935,11 @@ def write_back(layout: dict, state: dict, config: dict, session: str) -> dict:
         removed["delete"] = []  # a move's new place did not come back, so keep its old one
     pulled_ok = not pull
     if pull:
-        listing = Path(tempfile.mkstemp(prefix="unitap-writeback-", suffix=".txt")[1])
         try:
-            listing.write_text("".join(rel + "\n" for rel in pull), encoding="utf-8")
-            # -r: a folder the Editor moved comes back with its contents
-            _rsync(["-a", "-r", f"--files-from={listing}", f"{state['target']}:{state['root']}/{layout['projectRel']}/",
-                    str(project) + "/"], timeout=1800)
+            with _rsync_listing(pull) as listing:
+                # -r: a folder the Editor moved comes back with its contents
+                _rsync(["-a", "-r", f"--files-from={listing}", f"{state['target']}:{state['root']}/{layout['projectRel']}/",
+                        str(project) + "/"], timeout=1800)
             report["wroteBack"] = pull[:MAX_PULLED_PATHS] + ([f"...{len(pull) - MAX_PULLED_PATHS} more"]
                                                              if len(pull) > MAX_PULLED_PATHS else [])
             print(f"[unitap] brought back {len(pull)} file(s) the {state['host']} Editor wrote, e.g. {pull[0]}",
@@ -928,8 +947,6 @@ def write_back(layout: dict, state: dict, config: dict, session: str) -> dict:
             pulled_ok = True
         except RemoteError as ex:
             report["writeBackError"] = str(ex)
-        finally:
-            listing.unlink(missing_ok=True)
     if removed["delete"] and pulled_ok:
         # Into a trash folder, not unlinked: the one step here that removes files in this tree.
         deleted, trash = _to_trash(project, removed["delete"], layout["key"])

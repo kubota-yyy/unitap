@@ -219,7 +219,9 @@ def wait_for_foreign_lease(
     started = time.monotonic()
     deadline = started + max(0.0, timeout_s)
     while True:
-        current = read_lease(project_root)
+        # 操作ロック取得直前に別セッションが予約の書き込みを始めていれば、完了後の値を読む。
+        with _lease_file_guard(project_root):
+            current = read_lease(project_root)
         if not lease_is_active(current) or (owner and current.get("owner") == owner):
             return time.monotonic() - started
         if not wait or time.monotonic() >= deadline:

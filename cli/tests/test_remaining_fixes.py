@@ -118,6 +118,17 @@ class MirrorDeletionTests(unittest.TestCase):
                 self.assertIn("Assets/A/New.cs.meta", report["mirrorDeletesKept"])
             os.utime(path, None)
 
+    def test_existing_move_destination_and_excluded_asset_keep_the_source_pair(self):
+        dirs = self.listing({"name": "Kept.cs"}, {"name": "Kept.cs.meta", "guid": "bbb"},
+                            {"name": "New.cs"}, {"name": "New.cs.meta", "guid": "aaa"})
+        for excludes in (["*.cs"], []):
+            if not excludes:
+                (self.project / "Assets/A/New.cs").write_text("local")
+            found = remote.mirror_deletions(self.project, dirs, time.time() + 60, excludes)
+            self.assertEqual([], found["delete"])
+            self.assertEqual([], found["movedIn"])
+            self.assertEqual(["Assets/A/New.cs.meta"], found["kept"])
+
     def test_truncated_listing_deletes_nothing(self):
         dirs = self.listing({"name": "Kept.cs"})
         dirs[0]["truncated"] = True
@@ -132,6 +143,17 @@ class MirrorDeletionTests(unittest.TestCase):
 
 
 class EditorExitTests(unittest.TestCase):
+    def test_batch_quit_never_requests_exit(self):
+        args = SimpleNamespace(project="/p", json=True)
+        with patch.object(session_commands, "list_unity_processes", return_value=[{"pid": 5, "command": "Unity -batchMode"}]), \
+                patch.object(session_commands, "_ask_editor_exit") as exit_editor, \
+                patch.object(session_commands, "kill_unity_processes") as kill, \
+                patch.object(session_commands, "print_unitap_response") as response:
+            session_commands.do_quit(args)
+            exit_editor.assert_not_called()
+            kill.assert_not_called()
+            self.assertEqual("editor_busy", response.call_args.args[1]["error"]["code"])
+
     def test_quit_timeout_keeps_busy_editor(self):
         args = SimpleNamespace(project="/p", json=True)
         with patch.dict(os.environ, {"UNITAP_QUIT_COMPILE_WAIT_SECONDS": "0"}), \

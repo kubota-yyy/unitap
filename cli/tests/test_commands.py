@@ -21,6 +21,17 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(1, send.call_count)
             wait.assert_not_called()
 
+    def test_mutating_command_can_retry_before_connect(self):
+        request = transport.build_request("undo", retryable=False)
+        with patch.object(transport.socket, "socket") as socket, \
+                patch.object(transport, "find_heartbeat", return_value={"port": 1}), \
+                patch.object(transport, "wait_for_connection", return_value={"port": 1}), \
+                patch.object(transport, "recv_exact", side_effect=[(2).to_bytes(8, "big"), b"{}"]):
+            socket.return_value.connect.side_effect = [ConnectionRefusedError(), None]
+            self.assertEqual({}, transport.send_with_retry("localhost", 1, request, 1, "/p", exit_on_error=False))
+            self.assertEqual(2, socket.return_value.connect.call_count)
+            socket.return_value.sendall.assert_called_once()
+
     def test_read_reconnects_only_between_attempts(self):
         request = transport.build_request("status")
         original = request.copy()

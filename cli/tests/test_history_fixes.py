@@ -128,12 +128,11 @@ class WriteBackTests(unittest.TestCase):
         git(self.project, "add", ".")
         git(self.project, "commit", "-qm", "init")
         (self.project / "Assets/Deleted.cs").unlink()
-        self.origin = time.time() - 10
-        old = self.origin - 100
-        (self.project / "Assets/Edited.cs").write_text("local edit")
         (self.project / "Assets/Same.cs").write_text("same")
-        os.utime(self.project / "Assets/Same.cs", (old, old))
-        os.utime(self.project / "Assets/Tracked.cs", (old, old))
+        self.origin = time.time()
+        edited = self.project / "Assets/Edited.cs"
+        edited.write_text("local edit")
+        os.utime(edited, (self.origin + 1, self.origin + 1))
         self.layout = {"project": self.project, "projectRel": "proj", "key": "proj"}
         self.state = {"host": "eipoc", "label": "m1", "root": "/mirror", "target": "e@h"}
 
@@ -160,9 +159,19 @@ class WriteBackTests(unittest.TestCase):
         self.assertIn("e@h:/mirror/proj/", rsynced[0])
         self.assertFalse(Path(listing.split("=", 1)[1]).exists())
 
+    def test_local_copy_with_old_mtime_survives_write_back(self):
+        path = self.project / "Assets/Tracked.cs"
+        os.utime(path, (1, 1))
+        files = [{"rel": "Assets/Tracked.cs", "mtime": time.time(), "size": 9}]
+        with patch.object(remote, "call_helper", return_value={"ok": True, "files": files, "originAt": time.time() - 60}), \
+                patch.object(remote, "_rsync") as pull:
+            report = remote.write_back(self.layout, self.state, {}, "s")
+            self.assertEqual(report["writeBackConflicts"], ["Assets/Tracked.cs"])
+            pull.assert_not_called()
+
     def test_moved_asset_is_not_duplicated(self):
-        (self.project / "Assets/Old.png").write_text("png")
-        (self.project / "Assets/Old.png.meta").write_text("fileFormatVersion: 2\nguid: abc123\n")
+        (self.project / "Assets/古い画像.png").write_text("png")
+        (self.project / "Assets/古い画像.png.meta").write_text("fileFormatVersion: 2\nguid: abc123\n")
         files = [
             {"rel": "Assets/Moved/Old.png", "mtime": time.time(), "size": 3},
             {"rel": "Assets/Moved/Old.png.meta", "mtime": time.time(), "size": 30, "guid": "abc123"},

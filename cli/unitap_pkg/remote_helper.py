@@ -44,10 +44,14 @@ def project_path_from_command(command):
     return None
 
 
-def unity_editors():
+def _processes():
+    return _out(["ps", "-axww", "-o", "pid=,rss=,command="]).splitlines()
+
+
+def unity_editors(processes=None):
     """Running Unity Editors (AssetImportWorkers excluded), with their -projectPath."""
     editors = []
-    for line in _out(["ps", "-axww", "-o", "pid=,rss=,command="]).splitlines():
+    for line in (_processes() if processes is None else processes):
         match = re.match(r"\s*(\d+)\s+(\d+)\s+(.*)", line)
         if not match:
             continue
@@ -148,6 +152,7 @@ def _mirrors(key, editors=None, now=None):
             "owner": owner,
             "ownerActive": _owner_active(owner, now),
             "editorPids": [e["pid"] for e in running],
+            "batchMode": any(e.get("batchMode") for e in running),
             "lastSyncAt": meta.get("lastSyncAt"),
             "libraryReady": bool(meta.get("libraryReady")),
         })
@@ -186,28 +191,26 @@ def probe(params):
 
 
 def _quit_editor(mirror):
-    """Ask the mirror's own unitap to quit its Editor (graceful); fall back to SIGTERM."""
+    """Only the mirror's own CLI may close the Editor. Keep ownership until exit is confirmed."""
     owner = mirror.get("owner") or {}
     entry, project = owner.get("entry"), owner.get("project")
-    if entry and project and Path(entry).exists():
-        env = dict(os.environ, UNITAP_HOST="local", UNITAP_SESSION=str(owner.get("session") or "unitap-remote-reap"))
-        try:
-            subprocess.run([sys.executable, entry, "--project", project, "--json", "--ignore-lease", "quit"],
-                           capture_output=True, text=True, timeout=120, env=env)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    for pid in mirror.get("editorPids") or []:
-        try:
-            os.kill(pid, 0)
-            os.kill(pid, 15)
-        except OSError:
-            pass
+    root = Path(mirror["root"]).resolve()
+    if not entry or not project or not Path(entry).is_file() or not Path(project).is_dir():
+        return False
+    if not all(Path(path).resolve().is_relative_to(root) for path in (entry, project)):
+        return False
+    env = dict(os.environ, UNITAP_HOST="local", UNITAP_SESSION=str(owner.get("session") or "unitap-remote-reap"))
+    try:
+        subprocess.run([sys.executable, entry, "--project", project, "--json", "quit"],
+                       capture_output=True, text=True, timeout=120, env=env, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    processes = _processes()
+    return bool(processes) and not _mirror_editors(root, unity_editors(processes))
 
 
-def _commands_in(root, processes=None):
-    """unitap commands still running against a mirror (a long automate keeps its owner untouched for a while)."""
-    if processes is None:
-        processes = _out(["ps", "-axww", "-o", "pid=,command="]).splitlines()
+def _commands_in(root, processes):
+    """A long automate may outlive the owner's timestamp."""
     base = str(root).rstrip("/") + "/"
     busy = []
     for line in processes:
@@ -216,6 +219,14 @@ def _commands_in(root, processes=None):
                 and "remote_helper" not in parts[1] and ("unitap" in parts[1] or "check.py" in parts[1]):
             busy.append(int(parts[0]))
     return busy
+
+
+def _busy(mirror, processes):
+    return mirror["batchMode"] or bool(_commands_in(mirror["root"], processes))
+
+
+def _process_error():
+    return {"ok": False, "error": {"code": "process_list_unavailable", "message": "Cannot verify mirror activity"}}
 
 
 def reap(params):
@@ -227,8 +238,11 @@ def reap(params):
     dry = bool(params.get("dryRun"))
     handle = _lock()
     try:
-        now, editors, reaped, kept = time.time(), unity_editors(), [], []
-        processes = _out(["ps", "-axww", "-o", "pid=,command="]).splitlines()
+        processes = _processes()
+        if not processes:
+            return _process_error()
+        editors = unity_editors(processes)
+        now, reaped, kept = time.time(), [], []
         for key in (sorted(p.name for p in BASE.iterdir() if p.is_dir()) if BASE.is_dir() else []):
             if not _KEY.match(key):
                 continue
@@ -236,11 +250,9 @@ def reap(params):
                 if not mirror["editorPids"] or mirror["ownerActive"]:
                     continue
                 name = f"{key}/{mirror['label']}"
-                if _commands_in(mirror["root"], processes):
+                if _busy(mirror, processes) or (not dry and not _quit_editor(mirror)):
                     kept.append(name)
                     continue
-                if not dry:
-                    _quit_editor(mirror)
                 reaped.append({"mirror": name, "pids": mirror["editorPids"],
                                "idleMinutes": int((now - float((mirror.get("owner") or {}).get("updatedAt") or 0)) / 60)})
         return {"ok": True, "reaped": reaped, "keptBusy": kept, "dryRun": dry}
@@ -268,23 +280,34 @@ def claim(params):
     project_rel = params.get("projectRel") or "."
     handle = _lock()
     try:
+        processes = _processes()
+        if not processes:
+            return _process_error()
+        editors = unity_editors(processes)
         now = time.time()
-        mirrors = _mirrors(key, now=now)
-        reaped = []
-        for mirror in mirrors:
-            if mirror["editorPids"] and not mirror["ownerActive"] and (mirror.get("owner") or {}).get("session") != session:
-                _quit_editor(mirror)
-                reaped.append(mirror["label"])
-        # The same agent session may drive several clones (subagents share the session id): each clone keeps its own
-        # mirror, or one clone's sync overwrites the other's tree mid-run (eipoc m2, 2026-11-01).
+        mirrors = _mirrors(key, editors, now)
+        # Subagents can share a session id. A different source tree must never sync over the same mirror.
         source_path = params.get("sourcePath")
-        chosen = next((m for m in mirrors if (m.get("owner") or {}).get("session") == session
-                       and (m.get("owner") or {}).get("sourcePath") in (None, source_path)), None)
-        wanted = params.get("label")
-        if chosen is None and wanted:
-            chosen = next((m for m in mirrors if m["label"] == wanted and not m["ownerActive"]), None)
+        chosen, free, ready, reaped = None, [], [], []
+        for mirror in mirrors:
+            owner = mirror.get("owner") or {}
+            if owner.get("session") == session and owner.get("sourcePath") in (None, source_path):
+                if chosen is None:
+                    chosen = mirror
+                continue
+            if _busy(mirror, processes):
+                continue
+            if not mirror["ownerActive"]:
+                if mirror["editorPids"]:
+                    if not _quit_editor(mirror):
+                        continue
+                    reaped.append(mirror["label"])
+                free.append(mirror)
+            if mirror.get("libraryReady"):
+                ready.append(mirror)
         if chosen is None:
-            free = [m for m in mirrors if not m["ownerActive"]]
+            chosen = next((m for m in free if m["label"] == params.get("label")), None)
+        if chosen is None:
             free.sort(key=lambda m: (bool(m["editorPids"]), -float(m.get("lastSyncAt") or 0)))
             chosen = free[0] if free else None
         created = seeded = False
@@ -295,7 +318,6 @@ def claim(params):
                 number += 1
             label = "m%d" % number
             root = BASE / key / label
-            ready = [m for m in mirrors if m.get("libraryReady")]
             ready.sort(key=lambda m: (bool(m["editorPids"]), -float(m.get("lastSyncAt") or 0)))
             if ready:
                 # APFS clone: a warm Library in seconds without using disk until files change.
@@ -366,18 +388,26 @@ def release(params):
         return {"ok": False, "error": {"code": "invalid_mirror", "message": "bad key/label"}}
     handle = _lock()
     try:
-        mirror = next((m for m in _mirrors(key) if m["label"] == label), None)
+        processes = _processes()
+        if not processes:
+            return _process_error()
+        editors = unity_editors(processes)
+        mirror = next((m for m in _mirrors(key, editors) if m["label"] == label), None)
         if mirror is None:
             return {"ok": True, "released": False, "message": "mirror not found"}
         owner = mirror.get("owner") or {}
         if owner.get("session") not in (session, None) and not params.get("force"):
             return {"ok": False, "error": {"code": "mirror_not_owned", "message": "Owned by another session"}, "owner": owner}
-        if params.get("quit") and mirror["editorPids"]:
-            _quit_editor(mirror)
+        if _busy(mirror, processes) or (params.get("quit") and mirror["editorPids"] and not _quit_editor(mirror)):
+            return {"ok": False, "error": {"code": "mirror_busy", "message": "Mirror busy or Editor exit unconfirmed"}}
         try:
-            _owner_path(key, label).unlink()
-        except OSError:
-            pass
+            if mirror["editorPids"] and not params.get("quit"):
+                # --keep-editor releases the claim but a future reap still needs the CLI and project paths.
+                _write_json(_owner_path(key, label), {"entry": owner.get("entry"), "project": owner.get("project")})
+            else:
+                _owner_path(key, label).unlink(missing_ok=True)
+        except OSError as ex:
+            return {"ok": False, "error": {"code": "release_failed", "message": str(ex)}}
         return {"ok": True, "released": True, "quitEditor": bool(params.get("quit") and mirror["editorPids"])}
     finally:
         handle.close()
@@ -395,13 +425,17 @@ def prune(params):
     days = float(params.get("days") or 14)
     handle = _lock()
     try:
+        processes = _processes()
+        if not processes:
+            return _process_error()
+        editors = unity_editors(processes)
         now, removed = time.time(), []
         for key in (sorted(p.name for p in BASE.iterdir() if p.is_dir()) if BASE.is_dir() else []):
             if not _KEY.match(key):
                 continue
-            for mirror in _mirrors(key, now=now):
+            for mirror in _mirrors(key, editors, now):
                 last = float(mirror.get("lastSyncAt") or 0) or (Path(mirror["root"]).stat().st_mtime)
-                if mirror["ownerActive"] or mirror["editorPids"] or now - last < days * 86400:
+                if mirror["ownerActive"] or mirror["editorPids"] or now - last < days * 86400 or _busy(mirror, processes):
                     continue
                 if params.get("dryRun"):
                     removed.append(mirror["root"])

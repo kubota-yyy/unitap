@@ -23,6 +23,17 @@ from .heartbeat import check_heartbeat_fresh, find_heartbeat
 from .unity import EditorDialogBlocking, is_unity_process_running
 
 
+class _NotSent(ConnectionError):
+    """The editor could not have received this request."""
+
+
+def _connect(sock, address):
+    try:
+        sock.connect(address)
+    except OSError as ex:
+        raise _NotSent(str(ex)) from ex
+
+
 def send_request(host: str, port: int, request: dict, timeout_s: float = 30) -> dict:
     """TCP 接続してリクエストを送信し、レスポンスを受信"""
     payload = json.dumps(request).encode("utf-8")
@@ -31,7 +42,7 @@ def send_request(host: str, port: int, request: dict, timeout_s: float = 30) -> 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     try:
-        sock.connect((host, port))
+        _connect(sock, (host, port))
         sock.sendall(header + payload)
 
         # レスポンスヘッダ受信
@@ -49,7 +60,7 @@ def send_request(host: str, port: int, request: dict, timeout_s: float = 30) -> 
 def send_pipe_request(pipe_socket_path: str, request: dict, timeout_s: float = 30) -> dict:
     """Unix domain socket 経由で Unitap pipe transport に送信する"""
     if not pipe_socket_path:
-        raise ConnectionError("Pipe socket path is missing")
+        raise _NotSent("Pipe socket path is missing")
 
     payload = json.dumps(request).encode("utf-8")
     header = struct.pack("<i", len(payload))
@@ -57,7 +68,7 @@ def send_pipe_request(pipe_socket_path: str, request: dict, timeout_s: float = 3
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout_s)
     try:
-        sock.connect(pipe_socket_path)
+        _connect(sock, pipe_socket_path)
         sock.sendall(header + payload)
 
         ack = recv_exact(sock, 1)
@@ -78,13 +89,13 @@ def send_pipe_request(pipe_socket_path: str, request: dict, timeout_s: float = 3
 def send_file_request(file_transport_directory: str, request: dict, timeout_s: float = 30) -> dict:
     """ファイル transport に request を置き、response を待つ"""
     if not file_transport_directory:
-        raise ConnectionError("File transport directory is missing")
+        raise _NotSent("File transport directory is missing")
 
     root = Path(file_transport_directory)
     requests_dir = root / "requests"
     responses_dir = root / "responses"
     if not requests_dir.exists() or not responses_dir.exists():
-        raise ConnectionError(f"File transport directory is not ready: {file_transport_directory}")
+        raise _NotSent(f"File transport directory is not ready: {file_transport_directory}")
 
     request_id = str(request.get("requestId") or uuid.uuid4())
     request_path = requests_dir / f"{request_id}.json"
@@ -191,7 +202,7 @@ def send_request_via_heartbeat(
 
     port_value = heartbeat.get("port", fallback_port)
     if not port_value:
-        raise ConnectionError("TCP port is unavailable")
+        raise _NotSent("TCP port is unavailable")
     host_value = str(heartbeat.get("host") or fallback_host)
     return send_request(host_value, int(port_value), request, timeout_s)
 
@@ -214,7 +225,7 @@ def send_request_to_current_transport(
         )
 
     if not fallback_port:
-        raise ConnectionError("Unitap heartbeat not found and TCP fallback port is unavailable")
+        raise _NotSent("Unitap heartbeat not found and TCP fallback port is unavailable")
     return send_request(fallback_host, int(fallback_port), request, timeout_s)
 
 
@@ -294,7 +305,9 @@ def send_with_retry(
     """現在の transport で送信。Connection refused/closed 時にドメインリロード待ちでリトライ"""
     current_port = port
 
-    for attempt in range(3):  # 復帰後の再接続断に備えて最大3回リトライ
+    for attempt in range(3):
+        if attempt:
+            request = dict(request, requestId=str(uuid.uuid4()), idempotencyKey=str(uuid.uuid4()))
         if on_dialog_check:
             on_dialog_check()
         try:
@@ -305,7 +318,15 @@ def send_with_retry(
                 fallback_host=host,
                 fallback_port=current_port,
             )
-        except (ConnectionRefusedError, ConnectionError, ConnectionResetError, TimeoutError, OSError, RuntimeError) as e:
+        except (OSError, RuntimeError) as e:
+            if not request.get("retryable", True) and not isinstance(e, _NotSent):
+                message = f"{request.get('command')} outcome unknown ({e}); not replayed. Check the Editor before retrying."
+                if exit_on_error:
+                    print(f"Error: {message}", file=sys.stderr)
+                    sys.exit(1)
+                raise ConnectionError(message) from e
+            if attempt == 2:
+                break
             if attempt == 0:
                 hb = find_heartbeat(project_path)
                 if not hb:
@@ -319,8 +340,6 @@ def send_with_retry(
                     if recovered_hb:
                         if recovered_hb.get("port"):
                             current_port = int(recovered_hb["port"])
-                        request["requestId"] = str(uuid.uuid4())
-                        request["idempotencyKey"] = str(uuid.uuid4())
                         continue
 
                     root = find_project_root(project_path)
@@ -370,10 +389,6 @@ def send_with_retry(
 
         if hb.get("port"):
             current_port = int(hb["port"])
-        # ドメインリロード後は古いリクエストファイルが再処理されるため
-        # idempotencyKey も再生成して衝突を防ぐ
-        request["requestId"] = str(uuid.uuid4())
-        request["idempotencyKey"] = str(uuid.uuid4())
 
     if exit_on_error:
         print("Error: Unity did not recover after retries", file=sys.stderr)

@@ -313,13 +313,35 @@ class HelperMirrorTests(unittest.TestCase):
         data = json.loads(owner.read_text())
         data["updatedAt"] = 1
         owner.write_text(json.dumps(data))
-        ps = f"500 python3 {first['root']}/unitap/cli/unitap.py wait_result"
+        os.utime(first["root"], (1, 1))
+        ps = f"500 200 python3 {first['root']}/unitap/cli/unitap.py wait_result"
         with patch.object(remote_helper, "_out", return_value=ps), patch.object(remote_helper, "_quit_editor") as quit_editor:
-            self.assertEqual([], remote_helper.prune({"days": -1, "dryRun": True})["removed"])
+            self.assertEqual([], remote_helper.prune({"days": 1, "dryRun": True})["removed"])
             second = remote_helper.claim({"key": "k", "session": "b", "label": label})
             self.assertNotEqual(label, second["label"])
             quit_editor.assert_not_called()
             self.assertEqual("a", json.loads(owner.read_text())["session"])
+
+    def test_missing_process_table_blocks_mirror_changes(self):
+        params = {"key": "k", "session": "a"}
+        params.update(label=remote_helper.claim(params)["label"])
+        with patch.object(remote_helper, "_out", return_value=""):
+            for action in (remote_helper.claim, remote_helper.release, remote_helper.reap, remote_helper.prune):
+                self.assertEqual("process_list_unavailable", action(params)["error"]["code"])
+            self.assertTrue(remote_helper._owner_path("k", params["label"]).exists())
+
+    def test_remote_quit_checks_exit_without_overriding_lease_or_signalling(self):
+        entry = self.base / "unitap.py"
+        self.base.mkdir(parents=True, exist_ok=True)
+        entry.touch()
+        mirror = {"root": str(self.base), "editorPids": [12],
+                  "owner": {"entry": str(entry), "session": "a", "project": str(self.base)}}
+        with patch.object(remote_helper.subprocess, "run") as run, patch.object(os, "kill") as kill, \
+                patch.object(remote_helper, "_processes", return_value=["1 200 init"]), \
+                patch.object(remote_helper, "unity_editors", return_value=[{"projectPath": str(self.base.resolve())}]):
+            self.assertFalse(remote_helper._quit_editor(mirror))
+            self.assertNotIn("--ignore-lease", run.call_args.args[0])
+            kill.assert_not_called()
 
     def test_batch_or_unconfirmed_exit_preserves_owner(self):
         first = remote_helper.claim({"key": "k", "session": "a"})

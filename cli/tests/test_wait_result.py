@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
@@ -46,7 +47,7 @@ class WaitResultTests(unittest.TestCase):
     def test_done_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = make_args(tmp)
-            open(args.done, "w").write("ok")
+            Path(args.done).write_text("ok")
             result = self.run_wait(args)
             self.assertTrue(result["done"])
             self.assertEqual(result["reason"], "done")
@@ -54,7 +55,7 @@ class WaitResultTests(unittest.TestCase):
     def test_failure_file_returns_its_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = make_args(tmp)
-            open(args.fail, "w").write("System.Exception: boom")
+            Path(args.fail).write_text("System.Exception: boom")
             result = self.run_wait(args)
             self.assertEqual(result["reason"], "failure_file")
             self.assertIn("boom", result["content"])
@@ -89,7 +90,7 @@ class WaitResultTests(unittest.TestCase):
     def test_stalled_progress(self):
         with tempfile.TemporaryDirectory() as tmp:
             progress = os.path.join(tmp, "progress.txt")
-            open(progress, "w").write("start\nwaiting for coins\n")
+            Path(progress).write_text("start\nwaiting for coins\n")
             clock = FakeClock()
             os.utime(progress, (clock.now, clock.now))
             result = self.run_wait(make_args(tmp, progress=progress, stall=5), clock=clock)

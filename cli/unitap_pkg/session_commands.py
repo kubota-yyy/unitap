@@ -338,6 +338,11 @@ def do_quit(args, _port=None) -> None:
             return
         print_unitap_response(args, {"ok": True, "result": {"quit": False, "message": "Unity is not running for this project."}})
         return
+    if any("-batchmode" in (proc.get("command") or "").lower().split() for proc in running):
+        print_unitap_response(args, {"ok": False, "error": {
+            "code": "editor_busy", "message": "Batch mode is running for this project. Editor left running.",
+        }})
+        return
     if not _wait_compile_before_quit(project_root):
         print_unitap_response(args, {"ok": False, "error": {
             "code": "editor_busy", "message": "Compile/import completion not confirmed. Editor left running.",
