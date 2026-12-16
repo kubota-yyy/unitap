@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -452,6 +453,25 @@ class GuiLaunchTests(unittest.TestCase):
             self.assertTrue(gui_launch.wanted({"UNITAP_GUI_LAUNCH": "1"}))
         with patch.object(gui_launch.sys, "platform", "linux"):
             self.assertFalse(gui_launch.wanted({"SSH_CONNECTION": "1"}))
+
+    def test_cleanup_unloads_finished_jobs_of_gone_projects_only_when_old(self):
+        now = 1_800_000_000.0
+        mine = gui_launch.LABEL_PREFIX + "aaaaaaaaaa."
+        old_other = f"{gui_launch.LABEL_PREFIX}bbbbbbbbbb.{int((now - 3600) * 1000)}"
+        new_other = f"{gui_launch.LABEL_PREFIX}cccccccccc.{int((now - 5) * 1000)}"
+        listing = "\n".join(["PID\tStatus\tLabel", f"-\t0\t{mine}{int(now * 1000)}", f"-\t-15\t{old_other}",
+                             f"-\t0\t{new_other}", f"123\t0\t{gui_launch.LABEL_PREFIX}dddddddddd.1",
+                             "-\t0\tcom.nilone.nek-testflight.1"])
+        calls = []
+
+        def fake(*args, timeout=15):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout=listing if args == ("list",) else "", stderr="")
+
+        with patch.object(gui_launch, "_launchctl", side_effect=fake), patch.object(gui_launch.time, "time", return_value=now):
+            gui_launch._cleanup_finished("gui/501", mine)
+        booted = [args[1].split("/", 2)[-1] for args in calls if args[0] == "bootout"]
+        self.assertEqual([f"{mine}{int(now * 1000)}", old_other], booted)
 
 
 if __name__ == "__main__":

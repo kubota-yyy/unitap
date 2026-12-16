@@ -40,12 +40,30 @@ def _job_pid(domain: str, label: str) -> int | None:
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
+OTHER_PROJECT_MIN_AGE = 600  # seconds: another project's job may be between its bootstrap and its first pid
+
+
+def _label_age(label: str, now: float) -> float | None:
+    stamp = label.rsplit(".", 1)[-1]
+    return now - int(stamp) / 1000 if stamp.isdigit() else None
+
+
+def _finished(label: str, prefix: str, now: float) -> bool:
+    """A finished one-shot Editor job to unload: this project's at once, another project's (a clone that may be gone, whose
+    own next launch would never come: 24 piled up on cypher by 2026-12-16) once it is older than OTHER_PROJECT_MIN_AGE."""
+    if label.startswith(prefix):
+        return True
+    age = _label_age(label, now) if label.startswith(LABEL_PREFIX) else None
+    return age is not None and age > OTHER_PROJECT_MIN_AGE
+
+
 def _cleanup_finished(domain: str, prefix: str) -> None:
-    """Unload earlier one-shot jobs of this project whose Editor has exited (never one that still runs)."""
+    """Unload earlier one-shot Editor jobs whose Editor has exited (never one that still runs)."""
     listing = _launchctl("list").stdout or ""
+    now = time.time()
     for line in listing.splitlines():
         parts = line.split("\t")
-        if len(parts) == 3 and parts[2].startswith(prefix) and parts[0] == "-":
+        if len(parts) == 3 and parts[0] == "-" and _finished(parts[2], prefix, now):
             _launchctl("bootout", f"{domain}/{parts[2]}")
 
 
@@ -96,8 +114,9 @@ def spawn(command: list[str], env: dict, project_root: Path) -> int:
     directory = Path.home() / ".unitap" / "gui-launch"
     directory.mkdir(parents=True, exist_ok=True)
     _cleanup_finished(domain, prefix)
-    for old in directory.glob(prefix + "*.plist"):
-        if _job_pid(domain, old.stem) is None:
+    now = time.time()
+    for old in directory.glob(LABEL_PREFIX + "*.plist"):
+        if _finished(old.stem, prefix, now) and _job_pid(domain, old.stem) is None:
             old.unlink(missing_ok=True)
     environment = {k: v for k, v in env.items() if not k.startswith("SSH_") and isinstance(v, str)}
     plist = directory / f"{label}.plist"
