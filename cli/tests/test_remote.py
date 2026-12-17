@@ -382,7 +382,10 @@ class HelperMirrorTests(unittest.TestCase):
                 data["updatedAt"] = time.time() - remote_helper.OWNER_STALE_SECONDS - 5
                 owner.write_text(json.dumps(data))
         editors = [{"pid": 10 + i, "projectPath": roots[s]} for i, s in enumerate(("fresh", "forgot", "busy"))]
-        ps = [f"500 python3 {roots['busy']}/unitap/cli/unitap.py --json wait_result"]
+        ps = [f"500 python3 {roots['busy']}/unitap/cli/unitap.py --json wait_result",
+              # The Editor's own helpers log under ~/.unitap/remote/...: not a running command (2026-12-18).
+              "600 /Applications/Unity/Hub/Editor/6000.6.12f1/Unity.app/Contents/Helpers/PackageManager/Server/"
+              f"UnityPackageManager server -s 11 --log-file {roots['forgot']}/Logs/upm.log --tag unitap"]
         with patch.object(remote_helper, "unity_editors", return_value=editors), \
                 patch.object(remote_helper, "_out", return_value="\n".join(ps)), \
                 patch.object(remote_helper, "_quit_editor") as quit_editor:

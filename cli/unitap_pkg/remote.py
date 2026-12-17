@@ -412,7 +412,13 @@ def evaluate(name: str, config: dict, probe: dict, *, version: str | None, sessi
     if version and version not in (probe.get("unityVersions") or []):
         reasons.append(f"Unity {version} not installed")
     if free_slots < 1:
-        reasons.append(f"no free Editor slot ({probe.get('editorCount')}/{probe.get('maxEditors')})")
+        reason = f"no free Editor slot ({probe.get('editorCount')}/{probe.get('maxEditors')})"
+        # Show Editors whose owner is gone so a waiting session cleans up instead of waiting (2026-12-18: two such
+        # Editors held eipoc for 3.5 days while sessions waited).
+        gone = [m.get("label") for m in probe.get("mirrors") or [] if m.get("editorPids") and not m.get("ownerActive")]
+        if gone:
+            reason += f"; owner gone: {', '.join(map(str, gone))} (unitap remote reap --target-host {name})"
+        reasons.append(reason)
     minimum = MIN_LOCAL_FREE_PERCENT if is_local else MIN_REMOTE_FREE_PERCENT
     if free_percent is None or free_percent < minimum:
         reasons.append(f"memory free {free_percent}% < {minimum:g}%")
