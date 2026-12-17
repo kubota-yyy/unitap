@@ -215,7 +215,9 @@ def _commands_in(root, processes):
     busy = []
     for line in processes:
         parts = line.strip().split(None, 1)
-        if len(parts) == 2 and base in parts[1] and "Unity.app/Contents/MacOS/" not in parts[1] \
+        # Skip the Editor and its helpers (UnityPackageManager logs under ~/.unitap/..., which read as "unitap";
+        # 2026-12-18 two Editors whose owners left on 12/14 were kept 3.5 days as busy because of it).
+        if len(parts) == 2 and base in parts[1] and "Unity.app/Contents/" not in parts[1] \
                 and "remote_helper" not in parts[1] and ("unitap" in parts[1] or "check.py" in parts[1]):
             busy.append(int(parts[0]))
     return busy
