@@ -27,6 +27,37 @@ class _NotSent(ConnectionError):
     """The editor could not have received this request."""
 
 
+class TransportError(ConnectionError):
+    """A request that failed for good, with the code to report."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def response(self) -> dict:
+        return {"ok": False, "error": {"code": self.code, "message": self.message}}
+
+
+class OutcomeUnknown(TransportError):
+    """The Editor may have received the request, so it was not sent again."""
+
+
+class UnitapExit(SystemExit):
+    """sys.exit(1) that keeps the reason, so --json and the execution history can report it."""
+
+    def __init__(self, error: TransportError):
+        super().__init__(1)
+        self.response = error.response()
+
+
+def _fail(error: TransportError, exit_on_error: bool, cause: Exception | None = None):
+    if not exit_on_error:
+        raise error from cause
+    print(f"Error [{error.code}]: {error.message}", file=sys.stderr)
+    raise UnitapExit(error) from cause
+
+
 def _connect(sock, address):
     try:
         sock.connect(address)
@@ -321,10 +352,7 @@ def send_with_retry(
         except (OSError, RuntimeError) as e:
             if not request.get("retryable", True) and not isinstance(e, _NotSent):
                 message = f"{request.get('command')} outcome unknown ({e}); not replayed. Check the Editor before retrying."
-                if exit_on_error:
-                    print(f"Error: {message}", file=sys.stderr)
-                    sys.exit(1)
-                raise ConnectionError(message) from e
+                _fail(OutcomeUnknown("outcome_unknown", message), exit_on_error, e)
             if attempt == 2:
                 break
             if attempt == 0:
@@ -352,21 +380,12 @@ def send_with_retry(
                         diag_parts.append(f"isCompiling={diag_hb.get('isCompiling')}")
                     diag_parts.append(f"process={'running' if process_running else 'not found'}")
                     print(f"  diagnostic: {', '.join(diag_parts)}", file=sys.stderr)
-                    if exit_on_error:
-                        if process_running:
-                            print(
-                                f"Error [unity_running_but_unitap_unavailable]: {e} "
-                                "(Unity process is running but Unitap is unavailable)",
-                                file=sys.stderr,
-                            )
-                        else:
-                            print(f"Error: {e} (Unity not running)", file=sys.stderr)
-                        sys.exit(1)
                     if process_running:
-                        raise ConnectionError(
-                            f"{e} (Unity process is running but Unitap is unavailable)"
-                        ) from e
-                    raise ConnectionError(f"{e} (Unity not running)") from e
+                        error = TransportError("unity_running_but_unitap_unavailable",
+                                               f"{e} (Unity process is running but Unitap is unavailable)")
+                    else:
+                        error = TransportError("unity_not_running", f"{e} (Unity not running)")
+                    _fail(error, exit_on_error, e)
             print(f"Connection lost ({e}), waiting for domain reload to complete...", file=sys.stderr)
 
         # transport接続確認込みで復帰を待つ。
@@ -382,18 +401,12 @@ def send_with_retry(
         hb = wait_for_connection(project_path, max_retries=reconnect_max_retries, require_tcp=True,
                                  **({"on_dialog_check": on_dialog_check} if on_dialog_check else {}))
         if not hb:
-            if exit_on_error:
-                print("Error: Unity did not recover in time", file=sys.stderr)
-                sys.exit(1)
-            raise ConnectionError("Unity did not recover in time")
+            _fail(TransportError("reconnect_failed", "Unity did not recover in time"), exit_on_error)
 
         if hb.get("port"):
             current_port = int(hb["port"])
 
-    if exit_on_error:
-        print("Error: Unity did not recover after retries", file=sys.stderr)
-        sys.exit(1)
-    raise ConnectionError("Unity did not recover after retries")
+    _fail(TransportError("reconnect_failed", "Unity did not recover after retries"), exit_on_error)
 
 
 def extract_wait_idle_state(result: dict, project_path: str | None) -> tuple[bool, bool]:
@@ -430,6 +443,79 @@ def _foreign_play_owner(project_path: str | None) -> dict | None:
     return foreign_play_owner(Path(project_path), resolve_session_owner())
 
 
+def _started_job_id(project_path: str | None, command: str, sent_at: float) -> str | None:
+    """The job in async-job.json that this start request created, or a running one it would have joined."""
+    root = find_project_root(project_path)
+    if not root:
+        return None
+    try:
+        job = json.loads((Path(root) / "Library" / "Unitap" / "async-job.json").read_text(encoding="utf-8"))
+        if job.get("command") != command or not job.get("jobId"):
+            return None
+        if job.get("status") == "running":
+            return job["jobId"]
+        # .NET writes seven fraction digits; Python before 3.11 reads at most six.
+        started = datetime.fromisoformat(str(job.get("startedAtUtc"))[:19]).replace(tzinfo=timezone.utc).timestamp()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return job["jobId"] if started >= int(sent_at) else None
+
+
+def _start_async_job(host, port, command, params, request_timeout_ms, request_timeout_s, project_path, deadline,
+                     on_dialog_check=None) -> dict:
+    """Start the job once, however long the Editor takes to answer.
+
+    compile_check refreshes the AssetDatabase before it answers, which often outlasts the short answer wait. The
+    Editor saves the job it started, so follow that job. Ask again only when the Editor answers other requests and
+    has no such job (the start request never reached it).
+    """
+    dialog_options = {"on_dialog_check": on_dialog_check} if on_dialog_check else {}
+    while True:
+        if on_dialog_check:
+            on_dialog_check()
+        sent_at = time.time()
+        try:
+            resp = send_with_retry(
+                host, port, build_request(command, params, request_timeout_ms, False),
+                timeout_s=request_timeout_s, project_path=project_path, exit_on_error=False, **dialog_options,
+            )
+        except OutcomeUnknown as ex:
+            print(f"[unitap] {command} has not answered yet; waiting for its job...", file=sys.stderr, flush=True)
+            last_error = ex
+        except TransportError as ex:
+            return ex.response()
+        else:
+            code = (resp.get("error") or {}).get("code")
+            if code != "timeout" or time.time() >= deadline:
+                return resp
+            last_error = resp["error"].get("message") or "the Editor reported a timeout"
+        while True:
+            if on_dialog_check:
+                on_dialog_check()
+            job_id = _started_job_id(project_path, command, sent_at)
+            if job_id:
+                return {"ok": True, "result": {"jobId": job_id, "status": "running"}}
+            if time.time() >= deadline:
+                return {"ok": False, "error": {
+                    "code": "start_timeout", "message": f"{command} did not start in time ({last_error})"}}
+            try:
+                answered = send_request_to_current_transport(
+                    project_path, build_request("status", {}, 5000), timeout_s=5,
+                    fallback_host=host, fallback_port=port,
+                )
+            except (OSError, RuntimeError):
+                root = find_project_root(project_path)
+                heartbeat = find_heartbeat(project_path)
+                if root and not (heartbeat and check_heartbeat_fresh(heartbeat)) and not is_unity_process_running(root):
+                    return {"ok": False, "error": {
+                        "code": "unity_not_running", "message": f"Unity exited before {command} started"}}
+            else:
+                # The Editor runs one request at a time: a status answer means the start request is not running.
+                if answered.get("ok") and not _started_job_id(project_path, command, sent_at):
+                    break
+            time.sleep(0.5)
+
+
 def poll_async_job(
     host: str,
     port: int,
@@ -450,36 +536,15 @@ def poll_async_job(
     if on_dialog_check:
         # メインスレッドがダイアログで止まっても、同期走査へ短時間で戻る。
         request_timeout_s = min(request_timeout_s, 5.0)
-    start_retry_deadline = time.time() + min(20.0, max(timeout_ms / 1000.0, 5.0))
 
-    # 1. ジョブ開始リクエスト（即座に返る）
-    while True:
-        if on_dialog_check:
-            on_dialog_check()
-        start_req = build_request(command, params, request_timeout_ms, False)
-        try:
-            resp = send_with_retry(
-                host,
-                current_port,
-                start_req,
-                timeout_s=request_timeout_s,
-                project_path=project_path,
-                **dialog_options,
-            )
-        except socket.timeout:
-            if time.time() < start_retry_deadline:
-                time.sleep(0.5)
-                continue
-            return {"ok": False, "error": {"code": "timeout", "message": "Start request timed out"}}
-        if resp.get("ok"):
-            break
-        error = resp.get("error", {}) if isinstance(resp, dict) else {}
-        # precondition_failed (PlayMode中) はループ脱出してリカバリパスへ
-        if error.get("code") == "precondition_failed":
-            break
-        if error.get("code") == "timeout" and time.time() < start_retry_deadline:
-            time.sleep(0.5)
-            continue
+    def start_job() -> dict:
+        return _start_async_job(host, current_port, command, params, request_timeout_ms, request_timeout_s,
+                                project_path, time.time() + max(timeout_ms / 1000.0, 20.0), on_dialog_check)
+
+    # 1. ジョブ開始リクエスト
+    resp = start_job()
+    # precondition_failed (PlayMode中) はリカバリパスへ
+    if not resp.get("ok") and (resp.get("error") or {}).get("code") != "precondition_failed":
         return resp
 
     result = resp.get("result") or {}
@@ -523,16 +588,7 @@ def poll_async_job(
         if hb.get("port"):
             current_port = int(hb["port"])
         # リトライ
-        retry_req = build_request(command, params, request_timeout_ms, False)
-        resp = send_with_retry(
-            host,
-            current_port,
-            retry_req,
-            timeout_s=request_timeout_s,
-            project_path=project_path,
-            exit_on_error=False,
-            **dialog_options,
-        )
+        resp = start_job()
         if not resp.get("ok"):
             return resp
         result = resp.get("result", {})

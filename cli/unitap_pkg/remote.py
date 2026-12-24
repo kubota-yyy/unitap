@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1066,6 +1067,8 @@ def _remote_env(layout: dict, state: dict) -> list[str]:
         "UNITAP_REMOTE_MIRROR": f"{state['host']}:{state['label']}",
         "UNITAP_SESSION": resolve_session_owner() or state["session"],
     }
+    if state.get("syncSeconds") is not None:
+        env["UNITAP_REMOTE_SYNC_SECONDS"] = str(state["syncSeconds"])  # for the execution history
     if (load_hosts().get(state["host"]) or {}).get("interactive"):
         env["UNITAP_NO_FOCUS"] = "1"  # a person uses that screen: never bring the Editor to the front
     commit = _git_value(layout["project"], "rev-parse", "--short=12", "HEAD")
@@ -1089,6 +1092,33 @@ def run_remote(layout: dict, state: dict, argv: list[str]) -> tuple[int, str]:
     return process.returncode, process.stdout
 
 
+def explicit_paths(args, layout: dict, root: str) -> tuple[list[str], list[tuple[str, Path]]]:
+    """Path options to append for the mirror (the last one wins), and [(file there, where it belongs here)].
+
+    The command runs from another folder on the other Mac, so a relative path named a file there that never
+    existed: all 66 `wait_result --done .tmp/...` calls timed out (2026-12-05..24, 4.7 h). An output outside the
+    mirrored tree cannot be written there at all, so it goes through the mirror and is copied to its place here.
+    """
+    options, deliveries = [], []
+    if args.command == "wait_result":
+        for name in ("done", "fail", "progress"):
+            if getattr(args, name, None):
+                options += [f"--{name}", str(getattr(args, name))]
+    option = {"capture": "output", "capture_editor": "output", "play": "capture_output"}.get(args.command)
+    raw = getattr(args, option, None) if option else None
+    if raw:
+        local = Path(os.path.abspath(raw))
+        flag = "--" + option.replace("_", "-")
+        if local.resolve().is_relative_to(layout["anchor"]):
+            options += [flag, str(local.resolve())]
+        else:
+            there = os.path.normpath(os.path.join(
+                root, layout["projectRel"], ".tmp", "unitap-output", f"{uuid.uuid4().hex[:8]}-{local.name}"))
+            options += [flag, there]
+            deliveries.append((there, local))
+    return options, deliveries
+
+
 def forward(args, placement: dict, project: Path, argv: list[str] | None = None) -> int:
     """Run this unitap invocation in the placement's mirror and print its (path-rewritten) output."""
     from . import qa_repeat
@@ -1105,9 +1135,24 @@ def forward(args, placement: dict, project: Path, argv: list[str] | None = None)
         if "--allow-repeat" not in argv:
             argv.append("--allow-repeat")
     state = prepare(placement, layout, sync=command not in NO_SYNC_COMMANDS)
-    code, stdout = run_remote(layout, state, argv)
     root = state["root"]
+    options, deliveries = explicit_paths(args, layout, root)
+    code, stdout = run_remote(layout, state, argv + options)
+    if code == 255 and not stdout.strip():
+        raise RemoteError("remote_connection_failed", f"ssh to {state['host']} failed; whether {command} ran there is "
+                          "unknown. Check with `status` before repeating it.", {"host": state["host"]})
+    delivered, undelivered = [], []
+    for there, local in deliveries:
+        stdout = stdout.replace(there, str(local))
+        if code == 0:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                _rsync(["-a", "--remove-source-files", f"{state['target']}:{there}", str(local)], timeout=600)
+                delivered.append(str(local))
+            except RemoteError:
+                undelivered.append(str(local))
     pulled, skipped = pull_paths(layout, state["target"], root, _mirror_paths_in(stdout, root))
+    pulled, skipped = delivered + pulled, undelivered + skipped
     if command not in NO_SYNC_COMMANDS:
         # e.g. a menu that regenerates tracked settings: show its files here right away, not only at the next sync.
         try:
@@ -1262,8 +1307,10 @@ def do_remote(args, _port=None) -> None:
                                                  "quit": not args.keep_editor}, timeout=300)
         if result.get("ok"):
             drop_placement(session, project)
+        failure = {} if result.get("ok") else {
+            "error": result.get("error") or {"code": "release_failed", "message": "The mirror was not released"}}
         _emit(args, {"ok": bool(result.get("ok")), "host": placement["host"], "label": placement["label"],
-                     "result": result, **written_back}, 0 if result.get("ok") else 1)
+                     "result": result, **failure, **written_back}, 0 if result.get("ok") else 1)
         return
     if action == "sync":
         state = prepare(placement, layout, sync=True)
@@ -1296,6 +1343,13 @@ def do_remote(args, _port=None) -> None:
             if not found.get("ok"):
                 _emit(args, {"ok": False, "host": placement["host"], "error": found.get("error")}, 1)
             waited = {"changed": found.get("changed") or [], "waited": found.get("waited")}
+            if found.get("editorExited"):
+                # Fetch what is there and fail: nothing will write the file any more.
+                pulled, skipped = pull_paths(layout, target, root, rels)
+                _emit(args, {"ok": False, "host": placement["host"], "pulled": pulled, "notPulled": skipped, **waited,
+                             "editorExited": True,
+                             "error": {"code": "editor_exited", "message": f"The Editor on {placement['host']} exited "
+                                       "while waiting; the awaited file did not change."}}, 1)
             rels = waited["changed"]
         pulled, skipped = pull_paths(layout, target, root, rels)
         _emit(args, {"ok": True, "host": placement["host"], "pulled": pulled, "notPulled": skipped, **waited})

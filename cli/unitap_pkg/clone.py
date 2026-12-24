@@ -15,12 +15,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .commands import print_unitap_response
 from .project import is_unity_project_root
-from .unity import list_unity_processes
+from .unity import _process_exists, list_unity_processes
 
 CLONE_MARKER_NAME = "clone.json"
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -36,7 +37,7 @@ def register(subparsers, dispatch_table) -> None:
         help="Create/list/remove a per-session copy of this project (git worktree + APFS-cloned Library)",
     )
     p_clone.add_argument("action", choices=("create", "list", "remove"))
-    p_clone.add_argument("--name", default=None, help="create: clone label (default: timestamp)")
+    p_clone.add_argument("--name", default=None, help="create: clone label (default: timestamp); remove: the label given to create")
     p_clone.add_argument("--dest", default=None, help="create: destination (default: sibling '<name>--<label>'); remove: clone project path")
     p_clone.add_argument(
         "--mode",
@@ -72,6 +73,10 @@ def clone_tree(src: Path, dest: Path) -> str:
     """APFS では clonefile(2) で複製する (容量をほぼ使わず数秒)。失敗時は通常コピー。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
+        fn = _clonefile_fn()
+        # A whole folder in one call: NEK's Library (44,000 files) took 1.2 s against 24.6 s for `cp -c` file by file.
+        if fn is not None and not os.path.lexists(dest) and fn(os.fsencode(src), os.fsencode(dest), 0x1) == 0:
+            return "clonefile"
         result = _run(["cp", "-cRp", str(src), str(dest)])
         if result.returncode == 0:
             return "clonefile"
@@ -193,6 +198,10 @@ def _checkout_submodules(repo_root: Path, dest_repo: Path, include_uncommitted: 
             shutil.rmtree(dest)
         result = _run(["git", "clone", "--quiet", "--local", "--no-checkout", str(src), str(dest)])
         if result.returncode != 0:
+            # "hardlink different from source" when the source repository changes meanwhile (harry, 2026-12-07)
+            shutil.rmtree(dest, ignore_errors=True)
+            result = _run(["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(src), str(dest)])
+        if result.returncode != 0:
             raise RuntimeError(f"submodule clone failed for {rel}: {result.stderr.strip()}")
         target = pinned
         if include_uncommitted:
@@ -306,6 +315,38 @@ def read_clone_marker(project: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _worktree_marker_path(repo: Path) -> Path | None:
+    """A note in the worktree's own git folder, so a create that was killed halfway can still be removed."""
+    result = _run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"])
+    git_dir = Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+    # Only a linked worktree has its own folder; never write into a main repository.
+    return git_dir / CLONE_MARKER_NAME if git_dir and git_dir.parent.name == "worktrees" else None
+
+
+def _read_unfinished_marker(project: Path) -> dict | None:
+    root = _git_toplevel(project) if project.is_dir() else None
+    path = _worktree_marker_path(root) if root else None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path else None
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or Path(data.get("gitRoot") or "").resolve() != root:
+        return None
+    return data
+
+
+def _discard_failed_clone(repo_root: Path | None, created: Path, branch: str | None) -> None:
+    """Remove what this create made; the destination did not exist before it."""
+    if repo_root is not None:
+        _run(["git", "-C", str(repo_root), "worktree", "remove", "--force", "--force", str(created)])
+    if created.exists():
+        shutil.rmtree(created, ignore_errors=True)
+    if repo_root is not None:
+        _run(["git", "-C", str(repo_root), "worktree", "prune"])
+        if branch:
+            _run(["git", "-C", str(repo_root), "branch", "-D", branch])  # new, still at the source's HEAD
+
+
 def _copy_git_paths(repo_root: Path, dest_repo: Path, paths: list[str]) -> list[str]:
     copied = []
     for rel in paths:
@@ -334,8 +375,20 @@ def _git_lines(repo_root: Path, *args: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line.strip()]
 
 
-def create_clone(
+def create_clone(src: Path, **options) -> dict:
+    """Create a clone; on failure leave nothing behind (a leftover without a marker could never be removed)."""
+    made: dict = {}
+    try:
+        return _create_clone(src, made, **options)
+    except BaseException:
+        if made:
+            _discard_failed_clone(made["repo"], made["path"], made["branch"])
+        raise
+
+
+def _create_clone(
     src: Path,
+    made: dict,
     *,
     label: str,
     mode: str = "auto",
@@ -353,6 +406,14 @@ def create_clone(
 
     warnings: list[str] = []
     steps: list[str] = []
+    seconds: dict[str, float] = {}
+    lap_at = time.monotonic()
+
+    def lap(name: str) -> None:
+        nonlocal lap_at
+        now = time.monotonic()
+        seconds[name] = round(now - lap_at, 1)
+        lap_at = now
 
     if mode == "worktree":
         rel = src.relative_to(repo_root)
@@ -366,10 +427,19 @@ def create_clone(
         result = _run(cmd)
         if result.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {result.stderr.strip() or result.stdout.strip()}")
+        made.update(repo=repo_root, path=dest_repo, branch=branch)
+        unfinished = _worktree_marker_path(dest_repo)
+        if unfinished is not None:
+            unfinished.write_text(json.dumps({
+                "source": str(src), "mode": mode, "label": label, "branch": branch, "gitRoot": str(dest_repo),
+                "creatingPid": os.getpid(),
+            }), encoding="utf-8")
         counts = _populate_worktree(repo_root, dest_repo, include_uncommitted)
         steps.append(f"git worktree add (files: {counts['cloned']} cloned, {counts['copied']} copied)")
+        lap("files")
         for note in _checkout_submodules(repo_root, dest_repo, include_uncommitted):
             (warnings if "skipped" in note else steps).append(note)
+        lap("submodules")
         if counts["copied"]:
             warnings.append(f"{counts['copied']} file(s) were copied without APFS clonefile.")
 
@@ -382,6 +452,7 @@ def create_clone(
         if ignored:
             _copy_git_paths(repo_root, dest_repo, ignored)
             steps.append(f"copied {len(ignored)} ignored path(s) under Assets/Packages/ProjectSettings")
+        lap("ignoredFiles")
 
         if include_uncommitted:
             steps.append("kept uncommitted changes and untracked files from the source working tree")
@@ -391,12 +462,14 @@ def create_clone(
         if dest_project.exists():
             raise FileExistsError(f"Destination already exists: {dest_project}")
         dest_project.mkdir(parents=True)
+        made.update(repo=None, path=dest_project, branch=None)
         methods = set()
         for entry in sorted(src.iterdir()):
             if entry.name in _SNAPSHOT_EXCLUDES:
                 continue
             methods.add(clone_tree(entry, dest_project / entry.name))
         steps.append(f"snapshot copy ({'/'.join(sorted(methods)) or 'empty'})")
+        lap("files")
 
     link_roots = [(repo_root, dest_repo)] if mode == "worktree" else [(src, dest_project)]
     links = _retarget_symlinks(dest_project, link_roots)
@@ -418,6 +491,7 @@ def create_clone(
         steps.append(f"Library copied ({method})")
         if method != "clonefile":
             warnings.append("Library was copied without APFS clonefile; this used real disk space.")
+        lap("library")
     _reset_library_state(dest_project)
 
     marker = {
@@ -432,6 +506,9 @@ def create_clone(
     }
     _marker_path(dest_project).parent.mkdir(parents=True, exist_ok=True)
     _marker_path(dest_project).write_text(json.dumps(marker, indent=2, ensure_ascii=False), encoding="utf-8")
+    if mode == "worktree" and unfinished is not None:
+        unfinished.unlink(missing_ok=True)
+    made.clear()  # usable and removable from here on
 
     missing = unresolved_file_packages(dest_project)
     if missing:
@@ -450,6 +527,7 @@ def create_clone(
         "mode": mode,
         "label": label,
         "steps": steps,
+        "seconds": seconds,
         "unresolvedFilePackages": missing,
         "warnings": warnings,
         "next": [
@@ -594,10 +672,44 @@ def _split_unity_metas(repo_root: Path, porcelain: list[str]) -> tuple[list[str]
     return rest, metas
 
 
+def clone_path_for_name(src: Path, name: str) -> Path:
+    """Where `clone create --name <name>` put its project."""
+    if not _LABEL_PATTERN.match(name):
+        raise ValueError("--name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    src = src.resolve()
+    known = [Path(c["projectPath"]) for c in list_clones(src) if c.get("label") == name]
+    if len(known) == 1:
+        return known[0]
+    if known:
+        raise ValueError(f"{len(known)} clones are named {name}; pass --dest: {', '.join(map(str, known))}")
+    repo_root = _git_toplevel(src)
+    candidates = [src.parent / f"{src.name}--{name}"]
+    if repo_root:
+        candidates.insert(0, repo_root.parent / f"{repo_root.name}--{name}" / src.relative_to(repo_root))
+    found = next((c for c in candidates if c.exists()), None)
+    if found is None:
+        raise ValueError(f"No clone named {name} next to {src}. `clone list` shows the clones.")
+    return found
+
+
+def _is_registered_worktree(source_repo: Path, git_root: Path) -> bool:
+    result = _run(["git", "-C", str(source_repo), "worktree", "list", "--porcelain"])
+    if result.returncode != 0:
+        raise RuntimeError(f"git worktree list failed: {result.stderr.strip()}")
+    return any(line.startswith("worktree ") and Path(line[len("worktree "):]).resolve() == git_root.resolve()
+               for line in result.stdout.splitlines())
+
+
 def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
     src = src.resolve()
     target = target.resolve()
     marker = read_clone_marker(target)
+    unfinished = None if marker else _read_unfinished_marker(target)
+    if unfinished:
+        pid = unfinished.get("creatingPid")
+        if isinstance(pid, int) and _process_exists(pid):
+            raise RuntimeError(f"{target} is still being created (pid {pid}).")
+        marker = unfinished
     if not marker or Path(marker.get("source", "")).resolve() != src:
         raise PermissionError(f"{target} is not a clone created from {src}; refusing to delete it.")
     if list_unity_processes(target):
@@ -605,6 +717,12 @@ def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
 
     git_root = Path(marker["gitRoot"]) if marker.get("gitRoot") else None
     check_root = git_root or (target if (target / ".git").exists() else None)
+    registered = True
+    if marker.get("mode") == "worktree" and git_root is not None:
+        registered = _is_registered_worktree(_git_toplevel(src), git_root)
+        if not registered and not force:
+            raise RuntimeError(f"{git_root} is no longer registered as a git worktree, so its changes cannot be "
+                               "checked. Look inside, then pass --force to delete the folder.")
     unity_metas: list[str] = []
     if check_root is not None and not force:
         nested = _nested_repo_problems(check_root)
@@ -629,12 +747,15 @@ def remove_clone(src: Path, target: Path, *, force: bool = False) -> dict:
 
     if marker.get("mode") == "worktree" and git_root is not None:
         source_repo = _git_toplevel(src)
-        # Submodule cleanliness is already verified above by _nested_repo_problems();
-        # git requires double --force to remove a worktree that contains submodules.
-        cmd = ["git", "-C", str(source_repo), "worktree", "remove", "--force", "--force", str(git_root)]
-        result = _run(cmd)
-        if result.returncode != 0:
-            raise RuntimeError(f"git worktree remove failed: {result.stderr.strip()}")
+        if registered:
+            # Submodule cleanliness is already verified above by _nested_repo_problems();
+            # git requires double --force to remove a worktree that contains submodules.
+            cmd = ["git", "-C", str(source_repo), "worktree", "remove", "--force", "--force", str(git_root)]
+            result = _run(cmd)
+            if result.returncode != 0:
+                raise RuntimeError(f"git worktree remove failed: {result.stderr.strip()}")
+        else:
+            shutil.rmtree(git_root)
         removed = str(git_root)
     else:
         shutil.rmtree(target)
@@ -663,9 +784,10 @@ def do_clone(args, _port=None) -> None:
                 "untrackedWorktrees": list_untracked_worktrees(project, known_clones=clones),
             }
         elif args.action == "remove":
-            if not args.dest:
-                raise ValueError("clone remove requires --dest <clone project path>")
-            result = remove_clone(project, Path(args.dest), force=bool(args.force))
+            if not args.dest and not args.name:
+                raise ValueError("clone remove requires --name <label> or --dest <clone project path>")
+            target = Path(args.dest) if args.dest else clone_path_for_name(project, args.name)
+            result = remove_clone(project, target, force=bool(args.force))
         else:
             label = args.name or _default_label()
             if not _LABEL_PATTERN.match(label):

@@ -141,6 +141,7 @@ def editor_slot(project_root: Path, *, wait: bool = True, timeout_s: float = DEF
     deadline = started + timeout_s
     next_notice = started
     directory = _slot_directory()
+    starting = False
     try:
         directory.mkdir(parents=True, exist_ok=True)
         with _EditorOperationFileLock(directory / "editor-slots.lock") as lock:
@@ -148,6 +149,7 @@ def editor_slot(project_root: Path, *, wait: bool = True, timeout_s: float = DEF
                 acquired = lock.try_acquire()
                 snapshot = editor_slot_snapshot(project_root)
                 if acquired and snapshot["available"]:
+                    starting = True
                     try:
                         yield _SlotReservation(snapshot, project_root)
                     finally:
@@ -169,4 +171,8 @@ def editor_slot(project_root: Path, *, wait: bool = True, timeout_s: float = DEF
                     next_notice = now + 60
                 time.sleep(min(POLL_SECONDS, max(0, deadline - now)))
     except OSError as ex:
+        if starting:
+            raise  # the launch itself failed; the slot was fine
+        if isinstance(ex, BrokenPipeError):
+            raise EditorSlotUnavailable({"reasons": ["The caller disconnected while waiting for a slot"]}) from ex
         raise EditorSlotUnavailable({"reasons": [f"Cannot access Editor slot lock/reservation: {ex}"]}) from ex

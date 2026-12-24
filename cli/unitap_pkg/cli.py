@@ -27,7 +27,7 @@ from .editor_lock import (
 from .heartbeat import check_heartbeat_fresh, find_heartbeat
 from .project import ProjectResolutionError, resolve_project_root
 from .runtime_diagnostics import classify_unity_unavailability
-from .transport import wait_for_connection
+from .transport import UnitapExit, wait_for_connection
 from .unity import (
     EditorDialogBlocking, check_known_dialogs, dismiss_known_dialogs_once,
     dismiss_startup_dialogs_async, focus_unity_editor, is_unity_process_running,
@@ -176,6 +176,7 @@ def _print_unity_unavailability(args, process_running: bool, *, state: str | Non
 
 
 def _record_command_history(args, started_at: float) -> None:
+    args._history_recorded = True
     if bool(getattr(args, "_skip_history", False)):
         return
     record_execution_history(
@@ -300,6 +301,17 @@ def _dispatch_command(args, handler, port, project, started_at):
             sys.exit(1)
     except SystemExit as ex:
         args._command_exit_code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
+        if isinstance(ex, UnitapExit):
+            # The transport already explained itself on stderr; give --json and the history the same reason.
+            args._last_unitap_response = ex.response
+            if args.json:
+                print(json.dumps(ex.response, indent=2, ensure_ascii=False))
+        raise
+    except EditorDialogBlocking:
+        raise
+    except Exception as ex:
+        args._command_exit_code = 1
+        args._last_unitap_response = {"ok": False, "error": {"code": "internal_error", "message": f"{type(ex).__name__}: {ex}"}}
         raise
     finally:
         # The outer dialog guard owns the history row for a blocking dialog.
@@ -746,9 +758,39 @@ def _main_with_dialog_guard():
         sys.exit(1)
 
 
+def _record_early_exit(args, exit_code) -> None:
+    """Failures before the command ran (no Editor, no pool Mac, bad arguments) left no trace in the history."""
+    if exit_code in (None, 0) or getattr(args, "_history_recorded", False) or getattr(args, "_ran_elsewhere", False):
+        return
+    if getattr(args, "_command_exit_code", None) is None:
+        args._command_exit_code = exit_code if isinstance(exit_code, int) else 1
+    try:
+        _record_command_history(args, args._command_started_at)
+    except Exception as ex:  # noqa: BLE001 - e.g. no project: never hide the real failure
+        print(f"[unitap] history not written: {ex}", file=sys.stderr)
+
+
+def _wait_path(raw: str | None, project: Path | None) -> str | None:
+    """Absolute form of a wait_result path: relative to the current folder, or to the project (as QA prints it)."""
+    if not raw or os.path.isabs(raw):
+        return raw
+    here = os.path.abspath(raw)
+    if project is None or os.path.exists(os.path.dirname(here)):
+        return here
+    return str(project / raw)
+
+
 def _main():
     parser, dispatch_table = build_parser()
     args = parser.parse_args()
+    try:
+        _run(args, dispatch_table)
+    except SystemExit as ex:
+        _record_early_exit(args, ex.code)
+        raise
+
+
+def _run(args, dispatch_table):
     setattr(args, "_last_unitap_response", None)
     setattr(args, "_command_exit_code", None)
     command_started_at = time.time()
@@ -841,13 +883,9 @@ def _main():
         if args.after is not None and (not math.isfinite(args.after) or not 0 <= args.after <= 253402300799):
             _print_cli_error(args, "invalid_wait_result_args", "--after must be a valid nonnegative Unix timestamp")
             sys.exit(1)
-        notes = _fill_wait_result_args(args)
-        if not args.done:
+        if not args.done and not args.run_dir:
             _print_cli_error(args, "invalid_wait_result_args", "wait_result needs --done <file> or --run-dir <QA run folder>")
             sys.exit(1)
-        for note in notes:
-            print(f"[unitap] wait_result: {note}", file=sys.stderr)
-        args._wait_result_notes = notes
     if not math.isfinite(args.lock_timeout) or args.lock_timeout <= 0:
         print("Error: --lock-timeout must be > 0", file=sys.stderr)
         sys.exit(1)
@@ -863,6 +901,17 @@ def _main():
 
     if resolved_project:
         args.project = str(resolved_project)
+
+    if args.command == "wait_result":
+        # A pool Mac runs the command from another folder, so paths are settled here.
+        for name in ("run_dir", "done", "fail", "progress"):
+            setattr(args, name, _wait_path(getattr(args, name), resolved_project))
+        notes = _fill_wait_result_args(args)
+        for note in notes:
+            print(f"[unitap] wait_result: {note}", file=sys.stderr)
+        args._wait_result_notes = notes
+    if args.command in ("capture", "capture_editor") and args.output:
+        args.output = os.path.abspath(args.output)  # Unity resolves a relative path from the project, not from here
 
     if args.command not in _IDENTITY_CHECK_EXEMPT_COMMANDS and not foreign_cli_allowed():
         identity = check_cli_identity(resolved_project)
@@ -883,6 +932,7 @@ def _main():
                 )
                 sys.stdout.write(child.stdout)
                 sys.stdout.flush()
+                args._ran_elsewhere = True  # its history row is the child's
                 sys.exit(child.returncode)
             _print_cli_error(
                 args,
@@ -904,6 +954,7 @@ def _main():
             if placement is not None:
                 code = remote_pool.forward(args, placement, resolved_project)
                 setattr(args, "_command_exit_code", code)
+                args._ran_elsewhere = True  # its history row is in the mirror
                 sys.exit(code)
         except remote_pool.RemoteError as ex:
             _print_cli_error(args, ex.code, ex.message, ex.details)
@@ -1095,6 +1146,8 @@ def _main():
                             "source": "compile-errors.json (TCP unavailable)"
                         }
                         print(json.dumps(result, indent=2, ensure_ascii=False))
+                        args._last_unitap_response = {"ok": False, "result": result, "error": {
+                            "code": "compile_errors", "message": f"{len(error_entries)} compiler error(s); Unitap is unavailable"}}
                         sys.exit(1)
                 process_running = _is_unity_running_for_project(project_root)
                 if process_running:

@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from .constants import (
+    ASSET_IMPORT_TIMEOUT_MS,
     CONNECTION_RETRY_INTERVAL,
     CONNECTION_RETRY_MAX,
     DEFAULT_TIMEOUT_MS,
@@ -22,6 +23,7 @@ from .runtime_diagnostics import classify_unity_unavailability
 from .transport import (
     build_request,
     extract_wait_idle_state,
+    OutcomeUnknown,
     poll_async_job,
     send_request_to_current_transport,
     send_with_retry,
@@ -840,13 +842,25 @@ def do_wait_fsm(args, port: int) -> None:
     print_unitap_response(args, response)
 
 
+def _editor_is_gone(project_path: str | None) -> bool:
+    if not project_path:
+        return False
+    heartbeat = find_heartbeat(project_path)
+    if heartbeat and check_heartbeat_fresh(heartbeat):
+        return False
+    root = find_project_root(project_path)
+    return bool(root) and not is_unity_process_running(root)
+
+
 def wait_for_result_file(args, port: int, status_fn=None, console_fn=None, now_fn=time.time,
-                         sleep_fn=time.sleep, monotonic_fn=time.monotonic) -> dict:
+                         sleep_fn=time.sleep, monotonic_fn=time.monotonic, editor_gone_fn=None) -> dict:
     """Wait for a QA script's done/fail file, but stop as soon as waiting can no longer succeed.
 
-    Ends early on: the fail file, a new console error/exception, Play Mode exiting (--require-playing),
+    Ends early on: the fail file, a new console error/exception, Play Mode exiting (--require-playing), the Editor
+    exiting,
     or the progress file going stale (--progress/--stall). A plain timeout is the last resort.
     """
+    editor_gone_fn = editor_gone_fn or (lambda: _editor_is_gone(getattr(args, "project", None)))
     status_fn = status_fn or (lambda: send_unitap_sync(args, port, "status", {}, timeout_ms=3000, retryable=True))
     console_fn = console_fn or (lambda since: send_unitap_sync(
         args, port, "read_console", {"type": "error", "since": since, "limit": 5}, timeout_ms=3000, retryable=True))
@@ -862,6 +876,7 @@ def wait_for_result_file(args, port: int, status_fn=None, console_fn=None, now_f
     progress_started = False
     last_progress_signature = None
     last_progress_at = started
+    gone_checks = 0
 
     def finish(reason, **extra):
         return dict({"done": reason == "done", "reason": reason,
@@ -898,9 +913,13 @@ def wait_for_result_file(args, port: int, status_fn=None, console_fn=None, now_f
                 last_progress_signature = signature
                 last_progress_at = monotonic_fn()
                 progress_started = True
+        # Twice in a row: the process table can miss an Editor once.
+        gone_checks = gone_checks + 1 if editor_gone_fn() else 0
+        if gone_checks >= 2 and fresh_stat(args.done) is None and fresh_stat(args.fail) is None:
+            return finish("editor_exited")
         try:
-            status = status_fn()
-        except Exception:
+            status = {} if gone_checks else status_fn()
+        except (Exception, SystemExit):  # an unreachable Editor must not end the wait: it may be reloading
             status = {}
         state = status.get("result", {}) if isinstance(status, dict) and status.get("ok") else None
         if state is not None:
@@ -908,10 +927,10 @@ def wait_for_result_file(args, port: int, status_fn=None, console_fn=None, now_f
             seen_playing = seen_playing or playing
             if args.require_playing and not playing and not state.get("isCompiling") and not state.get("isUpdating"):
                 return finish("play_mode_exited" if seen_playing else "not_playing", editor=state)
-        if not args.ignore_errors:
+        if not args.ignore_errors and not gone_checks:
             try:
                 console = console_fn(since)
-            except Exception:
+            except (Exception, SystemExit):
                 console = {}
             entries = console.get("result", {}).get("entries", []) if isinstance(console, dict) and console.get("ok") else []
             if entries:
@@ -1492,7 +1511,7 @@ def do_sync_command(args, port: int) -> None:
     """Synchronous command dispatcher for simple request-response commands."""
     params = {}
     retryable = args.command in {"status", "read_console", "tool_list"}
-    timeout_ms = DEFAULT_TIMEOUT_MS
+    timeout_ms = ASSET_IMPORT_TIMEOUT_MS if args.command in ("refresh", "reimport") else DEFAULT_TIMEOUT_MS
 
     if args.command == "execute_menu":
         _check_execute_menu_blocklist(args, args.menuPath)
@@ -1558,7 +1577,7 @@ def do_sync_command(args, port: int) -> None:
             {
                 "ok": False,
                 "error": {
-                    "code": "connection_lost",
+                    "code": e.code if isinstance(e, OutcomeUnknown) else "connection_lost",
                     "message": str(e),
                 },
             },

@@ -621,6 +621,9 @@ def signature(path):
     return [newest, count]
 
 
+WATCH_EDITOR_SECONDS = 5.0
+
+
 def watch(params):
     """Wait here until one of the mirror paths differs from the caller's copy (or `timeout` passes).
 
@@ -634,12 +637,23 @@ def watch(params):
     timeout = min(max(float(params.get("timeout") or 0), 0.0), 3600.0)
     interval = min(max(float(params.get("interval") or 0.25), 0.05), 5.0)
     started = time.time()
+    # Without its Editor nothing will write the file any more: say so instead of waiting out the timeout.
+    editor_seen, editor_missing, next_editor_check = False, 0, started
     while True:
         changed = [rel for rel, before in baseline.items()
                    if ".." not in Path(rel).parts and signature(str(root / rel)) != before]
         waited = round(time.time() - started, 2)
         if changed or waited >= timeout:
             return {"ok": True, "changed": changed, "waited": waited}
+        if time.time() >= next_editor_check:
+            next_editor_check = time.time() + WATCH_EDITOR_SECONDS
+            processes = _processes()
+            if processes:  # an unreadable process table says nothing
+                alive = bool(_mirror_editors(root, unity_editors(processes)))
+                editor_seen = editor_seen or alive
+                editor_missing = 0 if alive else editor_missing + 1
+                if editor_seen and editor_missing >= 2:
+                    return {"ok": True, "changed": [], "waited": waited, "editorExited": True}
         time.sleep(min(interval, max(0.0, timeout - waited)))
 
 

@@ -307,6 +307,22 @@ def summarize_result_payload(result) -> dict | None:
     return summary or None
 
 
+# `remote` and `clone` answer with plain top-level fields; where the work went and how long it took are worth keeping.
+_PLACEMENT_KEYS = ("where", "host", "label", "syncSeconds", "created", "waited", "editorExited")
+
+
+def summarize_placement_payload(response: dict) -> dict | None:
+    summary = {key: response[key] for key in _PLACEMENT_KEYS
+               if isinstance(response.get(key), (str, int, float, bool))}
+    for key in ("changed", "pulled", "notPulled"):
+        if isinstance(response.get(key), list):
+            summary[f"{key}Count"] = len(response[key])
+    result = response.get("result")
+    if isinstance(result, dict) and isinstance(result.get("seconds"), dict):
+        summary["seconds"] = result["seconds"]
+    return summary or None
+
+
 def build_execution_history_entry(
     *,
     project_path: str | None,
@@ -350,6 +366,8 @@ def build_execution_history_entry(
                 if response_editor.get(key) is not None
             } or None
         result_summary = summarize_result_payload(response.get("result"))
+        if context["command"] in ("remote", "clone"):
+            result_summary = {**(result_summary or {}), **(summarize_placement_payload(response) or {})} or None
 
     if not ok and not error_code and exit_code not in (None, 0):
         error_code = "system_exit"
@@ -358,6 +376,11 @@ def build_execution_history_entry(
     lock_metadata = getattr(args, "_lock_metadata", None)
     lock_wait_ms = lock_metadata.get("lockWaitMs") if isinstance(lock_metadata, dict) else None
     lease_wait_ms = getattr(args, "_lease_wait_ms", None)
+    # Set by the Mac that forwarded this command, in front of which it synced its tree.
+    try:
+        remote_sync_seconds = float(os.environ["UNITAP_REMOTE_SYNC_SECONDS"])
+    except (KeyError, ValueError):
+        remote_sync_seconds = None
 
     return {
         "source": "unitap_cli",
@@ -378,6 +401,8 @@ def build_execution_history_entry(
         "callerPid": os.getppid(),
         "lockWaitMs": lock_wait_ms,
         "leaseWaitMs": lease_wait_ms,
+        "remoteOrigin": os.environ.get("UNITAP_REMOTE_ORIGIN"),
+        "remoteSyncSeconds": remote_sync_seconds,
         **context,
     }
 

@@ -66,7 +66,7 @@ UniCLI コマンドの引数調査には `describe unicli:NAME` を使う。`exe
 - タイムアウト後も Unity 側処理が継続する場合がある。状態・ログを調べ、同じ変更を自動再送しない。別バックエンドによる同一操作の再送もしない。
 - メニュー等で開始した Play Mode の QA スクリプトは `wait_result` で待つ。開始前の Unix timestamp を `--after` に渡し、前回の完了・失敗・進捗ファイルを除外する。`--progress` と `--start-timeout` を併用すると、新しい進捗が出ない QA を `not_started` で打ち切れる。メニュー実行の `ok` を確認してから待機し、スクリプト側は開始時と各段階で進捗ファイルに追記する。マーカーのパスは絶対パスを推奨する。
 - `--run-dir <QAの実行フォルダ>` を渡すと `done.txt`・`failure.txt`・`progress.txt` を自動で埋める。`--stall`・`--start-timeout` に `--progress` が無ければ `--done` と同じフォルダの `progress.txt` を使い（無ければその2つを外す）、`--start-timeout` に `--after` が無ければ今の時刻を使う。埋めた内容は `result.autoFilled` と stderr に出る（以前は引数エラーで止まっていた）。
-- `wait_result` は `result.reason` に `done` / `failure_file` / `console_error` / `play_mode_exited` / `not_playing` / `not_started` / `stalled` / `timeout` を返す。成功は `done` のみ。失敗時は `ok: false`、終了コード1、`error.code: wait_result_<reason>` となり、詳細は `result` に残る。同じ実行の完了・失敗ファイルが両方あれば失敗を優先する。`--after` を省略した既存の呼び出しではファイルの新旧を区別しない。
+- `wait_result` は `result.reason` に `done` / `failure_file` / `console_error` / `play_mode_exited` / `not_playing` / `not_started` / `stalled` / `editor_exited`（Editor が終了した）/ `timeout` を返す。相対パスは今いるフォルダ、無ければ対象プロジェクトから探す（別の Mac で動く時も同じ）。成功は `done` のみ。失敗時は `ok: false`、終了コード1、`error.code: wait_result_<reason>` となり、詳細は `result` に残る。同じ実行の完了・失敗ファイルが両方あれば失敗を優先する。`--after` を省略した既存の呼び出しではファイルの新旧を区別しない。
 - Unity は入れ子のコルーチン（`yield return OtherEnumerator()`）内の例外をログに出すだけで、親は再開も失敗もしない。QA スクリプトの外側で try/catch する場合は、入れ子の IEnumerator も自前で MoveNext して例外を失敗ファイルに書く。
 - `read_console` のログはドメインリロード（Play の開始・停止、コンパイル）をまたいで保持される。`compile_check` は実行時にクリアする。`--since` は UTC の ISO8601（`Z` 付き）で指定する。
 - UniCLI eval がコンパイルに失敗したらエラーを確認し、必要に応じて `compile_check` 後に状態を再確認する。eval のコード変更と Editor の復旧を区別する。
@@ -81,7 +81,9 @@ unitap --json wait_result --done <dir>/done.txt --fail <dir>/failure.txt --progr
 
 `--after` 指定時のコンソール監視もその時刻から始まる。開始確認や停滞の時間は、Unitap が待機を始めた時点・進捗の変更を検知した時点から単調時計で計測する。エラー検出と Editor への状態照会は従来どおり行い、開始待ち中でも検出した失敗は先に返す。
 
-排他は Unitap を経由する処理にのみ有効。非同期処理が開始応答を返した後までロックが継続する保証はない。履歴は `Library/Unitap/execution-history.jsonl`（8MB で `.1.jsonl` に 1 世代だけ退避。`UNITAP_HISTORY_MAX_BYTES` で変更、0 で無制限）。各行にセッション ID・lock/lease 待ち時間を残し、終了コードが非0なら成功として記録しない。`wait_result` はマーカーのパス・待機条件・終了理由・経過秒・開始検知の有無を記録する。exec / eval は backend・operation・コマンド名・timeout のみを要求情報に記録し、C# 本文や追加引数を記録しない。機能探索は履歴を増やさない。
+排他は Unitap を経由する処理にのみ有効。非同期処理が開始応答を返した後までロックが継続する保証はない。`compile_check` / `wait_idle` は取り込みで開始の応答が遅れても、Editor が保存したジョブを見つけて待ち続ける（送り直すのは、Editor が空いていてジョブも無い時だけ）。他の操作が `outcome_unknown` / `connection_lost` で終わった時は、実行された可能性があるので Editor の状態を見てから繰り返す。
+
+履歴は `Library/Unitap/execution-history.jsonl`（8MB で `.1.jsonl` に 1 世代だけ退避。`UNITAP_HISTORY_MAX_BYTES` で変更、0 で無制限）。各行にセッション ID・lock/lease 待ち時間を残し、終了コードが非0なら成功として記録しない。`wait_result` はマーカーのパス・待機条件・終了理由・経過秒・開始検知の有無を記録する。exec / eval は backend・operation・コマンド名・timeout のみを要求情報に記録し、C# 本文や追加引数を記録しない。機能探索は履歴を増やさない。
 
 ## テスト結果を記録する（test_runs）
 
@@ -141,8 +143,10 @@ unitap --json clone create --name wip --include-uncommitted  # 未コミット�
 unitap --json --project <clone> launch
 unitap --json clone list
 unitap --json --project <clone> quit
-unitap --json clone remove --dest <clone>                 # 未コミット変更・未参照コミットがあれば拒否
+unitap --json clone remove --name <label>  # または --dest <clone>               # 未コミット変更・未参照コミットがあれば拒否
 ```
+
+`clone create` は途中で失敗したら作りかけを片付ける。強制終了で残った作りかけは `clone remove --name <label> --force` で消せる。git の worktree 登録が無くなったフォルダは未コミット変更を確かめられないので、中を見てから `--force` を付ける。結果の `seconds` に段階ごとの秒数が出る。
 
 `clone remove` は、git が追跡している資産の横に複製の Editor が書いた未追跡 `.meta`（元リポジトリに `.meta` が commit されていない資産）だけなら止めず、`discardedUnityMetas` に出して消す。それ以外の変更があれば、ファイル名を添えて拒否する。`clone create` は `.meta` が git に無い資産を `warnings` に出す（複製ごとに別の GUID になるので、元の checkout の `.meta` を commit する）。別の checkout の `scripts/unitap` で clone を指した時は、その clone が読み込む unitap の CLI に自動で切り替えて実行する。
 
@@ -158,7 +162,7 @@ gitignore 済みで Unity が必要とするファイル（SDK・symlink 等）�
 - **置き忘れの Editor**: 写しの持ち主のセッションが2時間 unitap を使っていない（`release` を忘れた）写しの Editor は、`remote reap` が閉じる。写しでコマンドや batchmode が動いている間は回収・削除を見送る。終了を確認できない写しも別セッションに割り当てない。`remote release` が `mirror_busy` を返したら、作業が終わったかを確認してから再度解放する。cypher の launchd（`com.nilone.unitap.reap`）が30分ごとに `~/.agent-rules/unitap/reap-pool.py` で全 Mac へ流す（launchd は外付けボリュームの checkout を読めないことがあるため、unitap が `~/.unitap/remote_helper.py` に最新の helper を置き、それを送る）。`--dry-run` で対象だけ見られる。`file:` 参照のパッケージがプロジェクトの外にあれば、共通の親から同じ相対配置で送る。初回はプロジェクトと Library を送るので数分かかり、2つ目以降の複製は既存の複製から APFS clone で作る。プロジェクト直下の `unitap-remote.json` で `sync`（追加で送るパス。プロジェクトからの相対）と `exclude`（rsync の除外パターン）を足せる。`shared` は共通の親の隣にあり全 clone で共有するフォルダ（RWD の `../rwd-remote-asset`）で、各 Mac の `~/.unitap/remote/<key>/<名前>`（写しの隣）へ、中身が変わった時だけ送る。`only` で送る子フォルダを絞り、その中の `{version}` は `versionFrom`（プロジェクト内ファイルへの正規表現。`slug: true` で英数字以外を `-` に）から決まる。手元に無ければ `ERROR shared folder missing` を出す。
 - **写しの Editor が書いたファイルを戻す**: 写しの Editor が `Assets/` に書いたファイル（設定の再生成・新しいスクリプトの `.meta` など）は、同期するコマンドの直後・次の同期の直前・`remote release`・引数なしの `remote pull` で手元へ戻る（JSON の `remote.wroteBack`）。戻すのは、印（前回の同期）以降に手元で変えていないファイルと、手元に無く git も追跡していない新しいファイルだけ。手元で消した追跡ファイルは戻さない。両方で変わったものは `writeBackConflicts`、`ProjectSettings/`・`Packages/` の変化は `mirrorOnlyChanges` に名前だけ出す（必要なら確かめて手で取る）。300件を超えたら戻さず `writeBackSkipped`。別セッションが前に使った写しのファイルは戻さない。移動元の本体・`.meta` のどちらかが手元で変わっていた場合や移動先に既存ファイルがある場合は、両方を保護して `mirrorDeletesKept` に移動先を記録する。
 - **写しの Editor が消した・動かしたものも手元に反映する**: 写しの Editor が `Assets/` で消したファイル・フォルダは手元からも外し（`remote.deletedHere`）、消さずに `~/.unitap/write-back-trash/<日時>-<key>/` へ移す（`remote.trash`）。手元で前回の同期の後に作った・変えた・動かしたもの（mtime か ctime が新しい）と、同期から外している場所（`unitap-remote.json` の `exclude`）は消さない。動かした資産は `.meta` の GUID で見分け、新しい場所を戻して古い場所を外す。両方で変わっていた移動は `mirrorDeletesKept`、100件を超える削除は `mirrorDeletesSkipped` で何もしない。
-- **写しの結果を待つ**: `remote pull --wait-change 秒 <パス…>` は写しの側でパスが手元の写しと変わるまで（最大その秒数）待ってから、変わったものだけ取る（JSON の `changed`・`waited`）。1秒ごとの `remote pull` を繰り返さない（`admin/check.py` などはこれで待つ）。
+- **写しの結果を待つ**: `remote pull --wait-change 秒 <パス…>` は写しの側でパスが手元の写しと変わるまで（最大その秒数）待ってから、変わったものだけ取る（JSON の `changed`・`waited`）。待つ間に写しの Editor が終了したら、最大秒数を待たず `editor_exited` で失敗する。1秒ごとの `remote pull` を繰り返さない（`admin/check.py` などはこれで待つ）。
 - **結果**: 出力中の複製内のパスは手元のパスへ書き換え、名前の出たファイル・フォルダ（git 管理外）は手元の同じ場所へ持ち帰る。JSON 出力には `remote`（host・label・持ち帰ったパス）が付く。スクリプトが結果ファイルを自分で待つ時は `remote pull <手元のパス>...` で取り寄せる。引数の手元の絶対パスは複製内のパスへ直して渡す（相対パスは直さない）。QA の繰り返し防止（qa_repeat）は手元の git で判定する。`test_runs` は回した先の Mac に `origin`・`mirror` 付きで残る。
 - **始める前に決める**: lease を取ってから QA を流すスクリプトは、先に `remote place` を呼ぶ（`launch` と同じ判断で場所を決めて同期する。手元なら `placement: null`）。以後の `lease acquire` も同じ Editor に掛かる。
 - **終わる時**: `remote release` で回した先の Editor を閉じて複製を手放す（手元なら何もしない）。複製は残り、次のセッションが暖まった Library のまま使う。2時間触られていない複製の Editor は、別セッションが複製を取る時に閉じられる。`remote prune --days 14` で長く使っていない複製を消す。

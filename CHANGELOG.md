@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- From the execution history (2026-12-05..24, three Macs, 35,682 rows):
+  - `compile_check` / `wait_idle` follow the job the Editor saved when the start request is answered late (a long `AssetDatabase.Refresh`); since requests are no longer replayed this had failed 72 times after about 11 s. The start is sent again only when the Editor answers `status` and has no such job.
+  - `wait_result` settles relative paths before the command goes to a pool Mac, where they pointed into the home folder (all 66 such waits timed out, 4.7 h), and ends with `editor_exited` when the Editor is gone. `remote pull --wait-change` does the same.
+  - `capture` / `capture_editor` / `play --capture-output` on a pool Mac bring the image back to the requested path even when it is outside the mirrored tree (default `/tmp/...` included).
+  - Failures keep their reason: transport failures print a JSON error with `--json`, and the history records their code, failures before the command ran (no heartbeat, no pool Mac), `remote release` errors, the sync time and origin of forwarded commands and the duration of each `clone create` step. An error while an Editor starts is no longer reported as `editor_slot_unavailable`.
+  - `clone create` cleans up after a failure and retries a submodule without hardlinks; `clone remove` accepts `--name`, removes a create that was killed halfway and, with `--force`, a folder git no longer lists. Folders are cloned with one `clonefile(2)` call (NEK's Library: 24.6 s -> 1.2 s).
+  - `refresh` / `reimport` wait up to 300 s instead of 30 s.
+
 - Share the CLI command guard and history path. Check the lease again inside the operation lock and reject competing reservations. Parse spaced project paths consistently on local and remote Macs.
 - Retry a mutating request only when delivery has not started. Keep batch Editors and unfinished imports running. Remote cleanup respects active commands and leases and verifies exit before handing a mirror to another session.
 - Keep locally changed assets and their metadata together on mirror moves. Check non-ASCII GUID holders and close temporary rsync listings after each transfer.

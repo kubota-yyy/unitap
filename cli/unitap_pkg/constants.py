@@ -3,6 +3,8 @@ import re
 
 HEADER_SIZE = 8
 DEFAULT_TIMEOUT_MS = 30000
+# refresh / reimport answer only after the import; larger ones took over 30 s (2026-12).
+ASSET_IMPORT_TIMEOUT_MS = 300000
 HEARTBEAT_STALE_SECONDS = 10
 HEARTBEAT_STALE_SECONDS_COMPILING = 120
 HEARTBEAT_READ_RETRY_COUNT = 3
