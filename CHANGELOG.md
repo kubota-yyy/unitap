@@ -9,6 +9,7 @@
   - Failures keep their reason: transport failures print a JSON error with `--json`, and the history records their code, failures before the command ran (no heartbeat, no pool Mac), `remote release` errors, the sync time and origin of forwarded commands and the duration of each `clone create` step. An error while an Editor starts is no longer reported as `editor_slot_unavailable`.
   - `clone create` cleans up after a failure and retries a submodule without hardlinks; `clone remove` accepts `--name`, removes a create that was killed halfway and, with `--force`, a folder git no longer lists. Folders are cloned with one `clonefile(2)` call (NEK's Library: 24.6 s -> 1.2 s).
   - `refresh` / `reimport` wait up to 300 s instead of 30 s.
+  - A lease can name the process its session lives in (`UNITAP_SESSION_PID`) and ends when that process has gone, also on a pool Mac; a killed script used to hold the Editor until the TTL (about 60 refusals). `lease acquire` says who holds the Editor.
 
 - Share the CLI command guard and history path. Check the lease again inside the operation lock and reject competing reservations. Parse spaced project paths consistently on local and remote Macs.
 - Retry a mutating request only when delivery has not started. Keep batch Editors and unfinished imports running. Remote cleanup respects active commands and leases and verifies exit before handing a mirror to another session.

@@ -1059,7 +1059,7 @@ def prepare(placement: dict, layout: dict, *, sync: bool) -> dict:
 
 
 def _remote_env(layout: dict, state: dict) -> list[str]:
-    from .lease import resolve_session_owner
+    from .lease import GONE_SESSION_ENV, SESSION_PROCESS_ENV, resolve_session_owner, session_process
     env = {
         "PATH": REMOTE_PATH,
         HOST_ENV: "local",
@@ -1069,6 +1069,11 @@ def _remote_env(layout: dict, state: dict) -> list[str]:
     }
     if state.get("syncSeconds") is not None:
         env["UNITAP_REMOTE_SYNC_SECONDS"] = str(state["syncSeconds"])  # for the execution history
+    process = session_process()
+    if process:
+        env[SESSION_PROCESS_ENV] = process
+    if state.get("goneSession"):
+        env[GONE_SESSION_ENV] = state["goneSession"]
     if (load_hosts().get(state["host"]) or {}).get("interactive"):
         env["UNITAP_NO_FOCUS"] = "1"  # a person uses that screen: never bring the Editor to the front
     commit = _git_value(layout["project"], "rev-parse", "--short=12", "HEAD")
@@ -1090,6 +1095,17 @@ def run_remote(layout: dict, state: dict, argv: list[str]) -> tuple[int, str]:
     process = subprocess.run(["ssh", *SSH_OPTIONS, state["target"], shlex.join(command)],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
     return process.returncode, process.stdout
+
+
+def _gone_holder(stdout: str) -> str | None:
+    """The session whose lease refused this command there, when its process ran on this Mac and has ended."""
+    from .lease import holder_is_gone
+    try:
+        error = json.loads(stdout).get("error") or {}
+    except (ValueError, AttributeError):
+        return None
+    holder = (error.get("details") or {}).get("holder") if error.get("code") == "editor_leased" else None
+    return holder.get("owner") if holder_is_gone(holder) else None
 
 
 def explicit_paths(args, layout: dict, root: str) -> tuple[list[str], list[tuple[str, Path]]]:
@@ -1138,6 +1154,9 @@ def forward(args, placement: dict, project: Path, argv: list[str] | None = None)
     root = state["root"]
     options, deliveries = explicit_paths(args, layout, root)
     code, stdout = run_remote(layout, state, argv + options)
+    gone = _gone_holder(stdout) if code else None
+    if gone:  # only this Mac can see that process, so the pool Mac learns it here; the refused command had not started
+        code, stdout = run_remote(layout, {**state, "goneSession": gone}, argv + options)
     if code == 255 and not stdout.strip():
         raise RemoteError("remote_connection_failed", f"ssh to {state['host']} failed; whether {command} ran there is "
                           "unknown. Check with `status` before repeating it.", {"host": state["host"]})

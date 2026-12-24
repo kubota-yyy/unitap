@@ -130,7 +130,7 @@ unitap --json lease status
 
 `editor_leased` のメッセージと `details` には持ち主・メモ・残り秒数（`secondsLeft`）が出る。すぐ同じコマンドを打ち直しても同じ失敗になるので、待つなら `--lock-timeout 900` のように待ち時間を延ばし、`sleep` ループを書かない。競合する lease と排他ロックの待ち時間は、それぞれ既定30秒。長く待つ予定がある場合だけ、サブコマンドの前に `--lock-timeout 1800` などを明示する。lease 自体の有効期限（`--ttl`、既定1800秒）とは別の値。取得できなかった場合も履歴に待機時間を残す。lease ファイルの更新用ロックを取得できなければ `lease_file_busy` で終了し、lease を変更しない。
 
-他セッションの排他操作中は新しく予約できない。操作ロックを待つ間に別の予約が入った場合も、実行直前に `editor_leased` で止まる。終了し忘れた lease は期限で自動失効する。所有セッションが既に存在しない場合だけ `lease release --force` または各コマンドの `--ignore-lease` を使う。
+他セッションの排他操作中は新しく予約できない。操作ロックを待つ間に別の予約が入った場合も、実行直前に `editor_leased` で止まる。終了し忘れた lease は期限で自動失効する。スクリプトが自分専用の `UNITAP_SESSION` を付ける時は `UNITAP_SESSION_PID=<自分のPID>` も渡す。そのプロセスが途中で強制終了されると、期限を待たずに lease が外れる（別の Mac の Editor でも、プロセスのいる Mac から見つけて外す）。所有セッションが既に存在しない場合だけ `lease release --force` または各コマンドの `--ignore-lease` を使う。
 
 **並行に使う（clone）**: セッションごとに作業用プロジェクトを作り、別 Editor で開く。git リポジトリでは worktree、Library は APFS clone（容量をほぼ使わず数秒）で複製するため、初回起動の再インポートをほぼ省ける。複製先は元（worktree ではリポジトリ）の兄弟 `<name>--<label>` に置き、`file:../../pkg` の相対参照を保つ。
 

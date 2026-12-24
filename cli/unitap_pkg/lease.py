@@ -12,6 +12,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import socket
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,6 +51,59 @@ def resolve_session_owner(environ: dict | None = None) -> str | None:
         if value:
             return value if prefix is None else f"{prefix}:{value}"
     return None
+
+
+# The process a session name lives in ("nek-check-123" is one run of a script). When it is killed before it releases, its
+# lease would hold the Editor until the TTL (up to 25 min); with the process recorded, the lease ends with it.
+SESSION_PID_ENV = "UNITAP_SESSION_PID"          # a pid on this Mac, set by the script beside UNITAP_SESSION
+SESSION_PROCESS_ENV = "UNITAP_SESSION_PROCESS"  # the same as "host|pid|start", passed on to a pool Mac
+GONE_SESSION_ENV = "UNITAP_GONE_SESSION"        # a session whose process its own Mac found gone
+
+
+def _host_name() -> str:
+    return socket.gethostname().split(".")[0].lower()
+
+
+def _process_start(pid: int) -> str | None:
+    """The process's start time ("" when it is gone, None when ps could not tell)."""
+    try:
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                                env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode not in (0, 1):
+        return None
+    return " ".join(result.stdout.split())
+
+
+def session_process(environ: dict | None = None) -> str | None:
+    env = os.environ if environ is None else environ
+    if env.get(SESSION_PROCESS_ENV):
+        return env[SESSION_PROCESS_ENV]
+    pid = (env.get(SESSION_PID_ENV) or "").strip()
+    start = _process_start(int(pid)) if pid.isdigit() else None
+    return f"{_host_name()}|{pid}|{start}" if start else None
+
+
+def holder_is_gone(lease: dict | None) -> bool:
+    """True only when the lease names its process and that process has certainly ended."""
+    if not isinstance(lease, dict) or not lease.get("process"):
+        return False
+    if os.environ.get(GONE_SESSION_ENV) and lease.get("owner") == os.environ[GONE_SESSION_ENV]:
+        return True
+    host, _, rest = str(lease["process"]).partition("|")
+    pid, _, start = rest.partition("|")
+    if host != _host_name() or not pid.isdigit():
+        return False
+    now = _process_start(int(pid))
+    return now is not None and now != start
+
+
+def describe_holder(holder: dict | None) -> str:
+    holder = holder or {}
+    name = str(holder.get("owner") or holder.get("session") or "unknown")
+    detail = holder.get("note") or holder.get("command")
+    return name + (f" ({detail})" if detail else "")
 
 
 def _now() -> datetime:
@@ -108,7 +163,7 @@ def lease_is_active(lease: dict | None, now: datetime | None = None) -> bool:
     expires = _parse_time(lease.get("expiresAt"))
     if expires is None:
         return False
-    return expires > (now or _now())
+    return expires > (now or _now()) and not holder_is_gone(lease)
 
 
 def lease_snapshot(project_root: Path | None, owner: str | None = None) -> dict | None:
@@ -161,6 +216,7 @@ def acquire_lease(
                     "owner": owner,
                     "note": note if note is not None else (current.get("note") if renewing else None),
                     "callerPid": os.getppid(),
+                    "process": session_process() or (current.get("process") if renewing else None),
                     "acquiredAt": current.get("acquiredAt") if renewing else now.isoformat(),
                     "renewedAt": now.isoformat(),
                     "ttlSeconds": int(ttl_seconds),
@@ -171,7 +227,7 @@ def acquire_lease(
                 return lease
         if not wait or time.monotonic() >= deadline:
             raise EditorLeasedError(
-                message,
+                f"{message[:-1]}: {describe_holder(holder)}.",
                 {"holder": holder, "requestedBy": owner, "waitedSeconds": round(time.monotonic() - started, 3),
                  "hint": "Use a cloned project for parallel work, or increase --lock-timeout for a planned wait."},
             )
@@ -227,7 +283,7 @@ def wait_for_foreign_lease(
         if not wait or time.monotonic() >= deadline:
             expires = _parse_time((current or {}).get("expiresAt"))
             left = max(0, int((expires - _now()).total_seconds())) if expires else None
-            holder = f"{current.get('owner')}" + (f" ({current.get('note')})" if current.get("note") else "")
+            holder = describe_holder(current)
             raise EditorLeasedError(
                 f"Another session holds the Unity Editor lease for this project: {holder}"
                 + (f", for up to {left}s more" if left is not None else "") + ". "
